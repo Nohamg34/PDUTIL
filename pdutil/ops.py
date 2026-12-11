@@ -295,3 +295,55 @@ def clear_annotations(doc, pages=None):
 def flatten_annotations(doc):
     core.flatten(doc)
     return {"ok": True}
+
+
+# --------------------------------------------------------------------------- export image
+@op(modifies=False)
+def export_page_image(doc, output: str, pages=None, dpi: float = 150):
+    sel = parse_pages(pages if pages is not None else 1, doc.page_count, allow_duplicates=False)
+    from pathlib import Path
+    out = Path(output)
+    files = []
+    for p in sel:
+        target = out if len(sel) == 1 else out.with_name(f"{out.stem}_p{p + 1}{out.suffix}")
+        files.append(core.export_page_image(doc, p, target, float(dpi)))
+    return {"files": files}
+
+
+# --------------------------------------------------------------------------- mode correction
+@op(modifies=False)
+def get_review(doc, pages=None, status="open"):
+    sel = parse_pages(pages, doc.page_count, allow_duplicates=False)
+    return core.review_marks(doc, sel, status)
+
+
+@op()
+def add_review(doc, page, kind: str, text=None, occurrence: int = 1, rect=None, x=None, y=None, after_text=None,
+               replacement=None, comment=None, author: str = "Claude", relative: bool = False):
+    p = _page(doc, page)
+    point = _scale(doc, p, relative, x, y) if x is not None and y is not None else None
+    xref = core.add_review_mark(doc, p, kind, rect=_rect(doc, p, rect, relative), text=text,
+                                occurrence=int(occurrence), point=point, replacement=replacement,
+                                comment=comment, after_text=after_text, author=author)
+    return {"page": p + 1, "id": xref}
+
+
+@op()
+def set_review_status(doc, page, id: int, status: str = "done"):  # noqa: A002
+    core.set_review_status(doc, _page(doc, page), int(id), status)
+    return {"ok": True}
+
+
+@op()
+def apply_review(doc, page=None, id=None, pages=None):  # noqa: A002
+    """Applique une marque (page + id) ou toutes les suppressions/remplacements à faire."""
+    if id is not None:
+        p = _page(doc, page)
+        return {"results": [{"page": p + 1, "id": int(id), **core.apply_review_mark(doc, p, int(id))}]}
+    sel = parse_pages(pages if pages is not None else page, doc.page_count, allow_duplicates=False)
+    results = []
+    for m in core.review_marks(doc, sel, "open"):
+        if m["kind"] in ("delete", "replace"):
+            results.append({"page": m["page"], "id": m["id"],
+                            **core.apply_review_mark(doc, m["page"] - 1, m["id"])})
+    return {"results": results}

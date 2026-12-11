@@ -15,6 +15,21 @@ TOOL_NAMES = {
     "select": "Sélection", "hand": "Main", "text": "Texte", "arrow": "Flèche", "line": "Trait",
     "rect": "Rectangle", "ellipse": "Ellipse", "freehand": "Dessin libre", "highlight": "Surligner",
     "note": "Note", "image": "Image", "eraser": "Gomme",
+    "strike": "Barrer (supprimer)", "replace": "Remplacer le texte", "insert": "Insérer du texte",
+    "comment": "Commenter",
+}
+
+TOOL_HINTS = {
+    "select": "Clique une annotation pour la sélectionner · glisser pour déplacer · Suppr pour effacer",
+    "hand": "Glisse pour te déplacer dans le document",
+    "text": "Clique où placer le texte",
+    "image": "Clique ou trace un cadre, puis choisis l'image",
+    "eraser": "Clique une annotation pour l'effacer",
+    "strike": "Sélectionne le texte à supprimer : il sera barré en rouge",
+    "replace": "Sélectionne le texte à remplacer, puis tape le nouveau texte",
+    "insert": "Clique à l'endroit où insérer du texte",
+    "comment": "Sélectionne un passage pour le commenter",
+    "highlight": "Sélectionne le texte à surligner",
 }
 
 DEFAULTS = {
@@ -76,7 +91,7 @@ class PropsBar(QToolBar):
         self._loading = False
 
         self.title = QLabel("  ")
-        self.title.setStyleSheet("font-weight:600; padding: 0 6px;")
+        self.title.setObjectName("toolTitle")
         self.addWidget(self.title)
 
         self.color_btn = ColorButton(False, "Couleur")
@@ -102,6 +117,9 @@ class PropsBar(QToolBar):
         add("width", "  Épaisseur ", self.width_spin)
         add("fontsize", "  Taille ", self.font_spin)
         add("opacity", "  Opacité ", self.opacity_spin)
+        self.hint = QLabel()
+        self.hint.setObjectName("muted")
+        self.addWidget(self.hint)
 
         self.color_btn.colorChanged.connect(lambda c: self._store("color", c))
         self.fill_btn.colorChanged.connect(lambda c: self._store("fill", c))
@@ -118,7 +136,8 @@ class PropsBar(QToolBar):
         self.tool = tool
         s = self.settings.get(tool, {})
         self._loading = True
-        self.title.setText(f"  {TOOL_NAMES.get(tool, tool)}  ")
+        self.title.setText(TOOL_NAMES.get(tool, tool))
+        self.hint.setText("    " + TOOL_HINTS.get(tool, "Clique-glisse sur la page pour dessiner"))
         for key, acts in self._actions.items():
             for a in acts:
                 a.setVisible(key in s)

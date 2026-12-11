@@ -11,12 +11,24 @@ Boîte à outils PDF pour Windows, avec serveur MCP intégré pour Claude.
   - outil Sélection (`V`) : déplacer à la souris ou aux flèches du clavier, `Suppr` pour effacer, double-clic pour modifier un texte
   - gomme (`X`), annuler/rétablir (`Ctrl+Z` / `Ctrl+Y`), aplatir les annotations
 - **Images** : poser une image sur une page (outil `I`, cliquer ou tracer un cadre) ou l'ajouter comme nouvelle page ; créer un PDF depuis des images
+- **Exporter** une ou plusieurs pages en image PNG / JPG (`Ctrl+Maj+E`)
 - Glisser-déposer de fichiers sur la fenêtre ou dans les miniatures pour les insérer
+
+## Mode correction
+
+Outils de la barre de gauche (menu **Correction**) : **Barrer** `B` (texte à supprimer, barré rouge),
+**Remplacer** `M` (barré orange + nouveau texte), **Insérer** `K` (signe ^ bleu), **Commenter** `C` (surlignage violet).
+Les demandes s'affichent dans le panneau **Corrections** (à droite) : *Appliquer* supprime ou remplace réellement le texte
+dans le PDF, *Traité* / *Refuser* changent le statut. Ce sont des annotations PDF standard, visibles dans tout lecteur.
+
+Claude les lit avec `get_review`, les applique (`apply_review`) ou propose les siennes (`add_review`), et peut suivre
+tes modifications en direct avec `app_wait_for_changes`.
 
 ## Serveur MCP
 
 `pdutil-mcp.exe` (installé à côté de `PDUtil.exe`) est un serveur MCP stdio. Menu **Aide → Connecter à Claude (MCP)**
-configure Claude Desktop et/ou Claude Code en un clic. Manuellement :
+configure Claude Desktop (tous les emplacements de config détectés, y compris `%LOCALAPPDATA%\Claude-Data\…`,
+avec vérification après écriture ; quitte Claude Desktop avant) et/ou Claude Code. Manuellement :
 
 ```powershell
 claude mcp add --scope user pdutil -- "C:\Program Files\PDUtil\pdutil-mcp.exe"

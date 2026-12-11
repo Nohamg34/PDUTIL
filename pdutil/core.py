@@ -705,3 +705,378 @@ def set_metadata(doc, **fields) -> None:
         if v is not None:
             meta[k] = v
     doc.set_metadata(meta)
+
+
+# =========================================================================== export image
+def export_page_image(doc, page: int, output: str | os.PathLike, dpi: float = 150) -> str:
+    """Enregistre une page (annotations comprises) en PNG / JPG selon l'extension de `output`."""
+    out = Path(output)
+    ext = out.suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg"):
+        raise PdfError("Formats d'image pris en charge : .png, .jpg")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pix = doc[page].get_pixmap(dpi=int(dpi), annots=True, alpha=False)
+    if ext == ".png":
+        pix.save(str(out))
+    else:
+        pix.save(str(out), jpg_quality=92)
+    return str(out)
+
+
+# =========================================================================== mode correction
+# Les marques de correction sont des annotations PDF standard (visibles dans tout lecteur),
+# reconnues par leur sujet « PDUtil:<type>:<statut> ».
+REVIEW_KINDS = {
+    "delete": ("strikeout", "#e53935", "Supprimer"),
+    "replace": ("strikeout", "#f59e0b", "Remplacer"),
+    "comment": ("highlight", "#c4b5fd", "Commentaire"),
+    "insert": ("caret", "#2563eb", "Insérer"),
+}
+REVIEW_STATUSES = ("open", "done", "rejected")
+STATUS_FR = {"open": "à faire", "done": "traité", "rejected": "refusé"}
+
+
+def _words_in(pg, rect: fitz.Rect, words=None) -> list:
+    """Mots (coordonnées non tournées) dont le centre est dans rect."""
+    words = words if words is not None else pg.get_text("words", sort=True)
+    out = []
+    for w in words:
+        wr = fitz.Rect(w[:4])
+        c = fitz.Point((wr.x0 + wr.x1) / 2, (wr.y0 + wr.y1) / 2)
+        if rect.contains(c):
+            out.append(w)
+    return out
+
+
+def line_rects_visible(pg, words) -> list[list[float]]:
+    out = []
+    for r in _line_rects(words):
+        v = r * pg.rotation_matrix
+        v.normalize()
+        out.append([v.x0, v.y0, v.x1, v.y1])
+    return out
+
+
+def _line_rects(words) -> list[fitz.Rect]:
+    lines: dict[tuple, fitz.Rect] = {}
+    for w in words:
+        key = (w[5], w[6])
+        r = fitz.Rect(w[:4])
+        lines[key] = lines[key] | r if key in lines else r
+    return list(lines.values())
+
+
+def select_words(doc, page: int, rect: Sequence[float] | None = None, point: Sequence[float] | None = None,
+                 words: list | None = None) -> list:
+    """Mots touchés par une zone ou un point (espace visible). Sélection « texte » de l'appli."""
+    pg = doc[page]
+    words = words if words is not None else pg.get_text("words", sort=True)
+    if point is not None:
+        pt = _to_page_point(pg, *point)
+        return [w for w in words if fitz.Rect(w[:4]).contains(pt)][:1]
+    r = _to_page_rect(pg, rect)
+    out = [w for w in words if fitz.Rect(w[:4]).intersects(r)]
+    # on n'ajoute un mot que si la zone en couvre une part significative
+    keep = []
+    for w in out:
+        wr = fitz.Rect(w[:4])
+        inter = wr & r
+        if inter.width * inter.height >= 0.3 * wr.width * wr.height or wr.contains(r):
+            keep.append(w)
+    return keep
+
+
+def select_words_flow(doc, page: int, start: Sequence[float], end: Sequence[float], words: list | None = None) -> list:
+    """Sélection de texte « comme un traitement de texte » : du mot le plus proche de `start`
+    au mot le plus proche de `end`, dans l'ordre de lecture (espace visible)."""
+    pg = doc[page]
+    words = words if words is not None else pg.get_text("words", sort=True)
+    if not words:
+        return []
+
+    def nearest(pt):
+        p = _to_page_point(pg, *pt)
+        best, bd = None, math.inf
+        for i, w in enumerate(words):
+            r = fitz.Rect(w[:4])
+            dx = max(r.x0 - p.x, 0, p.x - r.x1)
+            dy = max(r.y0 - p.y, 0, p.y - r.y1)
+            d = dx * dx + 4 * dy * dy  # on privilégie la bonne ligne
+            if d < bd:
+                best, bd = i, d
+        return best, bd
+
+    i, di = nearest(start)
+    j, dj = nearest(end)
+    if di > 40 ** 2 and dj > 40 ** 2:
+        return []
+    if i > j:
+        i, j = j, i
+    return words[i:j + 1]
+
+
+def words_text(words) -> str:
+    out, last = [], None
+    for w in words:
+        key = (w[5], w[6])
+        if last is not None and key != last:
+            out.append("\n" if key[0] != last[0] else " ")
+        elif out:
+            out.append(" ")
+        out.append(w[4])
+        last = key
+    return "".join(out).replace(" \n", "\n")
+
+
+def _review_subject(kind: str, status: str = "open") -> str:
+    return f"PDUtil:{kind}:{status}"
+
+
+def _parse_subject(s: str):
+    parts = (s or "").split(":")
+    if len(parts) >= 3 and parts[0] == "PDUtil" and parts[1] in REVIEW_KINDS:
+        return parts[1], parts[2] if parts[2] in REVIEW_STATUSES else "open"
+    return None
+
+
+def add_review_mark(doc, page: int, kind: str, rect: Sequence[float] | None = None, text: str | None = None,
+                    occurrence: int = 1, words: list | None = None, point: Sequence[float] | None = None,
+                    replacement: str | None = None, comment: str | None = None, after_text: str | None = None,
+                    author: str = "Utilisateur") -> int:
+    """Crée une marque de correction.
+
+    delete / replace / comment : cible = `words` (liste de mots PyMuPDF), ou `text` (n-ième occurrence),
+    ou les mots dans `rect`. insert : au point (x, y) ou juste après `after_text`.
+    """
+    if kind not in REVIEW_KINDS:
+        raise PdfError(f"Type de correction inconnu : {kind} (delete, replace, insert, comment)")
+    pg = doc[page]
+    style, col, _ = REVIEW_KINDS[kind]
+    if kind == "insert":
+        if after_text:
+            hits = pg.search_for(after_text)
+            if len(hits) < occurrence:
+                raise PdfError(f"Texte « {after_text} » introuvable page {page + 1}.")
+            h = hits[occurrence - 1]
+            pt = fitz.Point(h.x1, (h.y0 + h.y1) / 2)
+        elif point is not None:
+            pt = _to_page_point(pg, *point)
+        else:
+            raise PdfError("Pour une insertion, indique x/y ou after_text.")
+        a = pg.add_caret_annot(pt)
+        a.set_colors(stroke=color(col))
+        a.set_info(content=replacement or comment or "", subject=_review_subject(kind), title=author)
+        a.update()
+        return a.xref
+    if words is None:
+        if text:
+            hits = pg.search_for(text)
+            if len(hits) < occurrence:
+                raise PdfError(f"Texte « {text} » introuvable page {page + 1}.")
+            # la recherche peut couvrir plusieurs lignes : on regroupe les rectangles consécutifs
+            target = hits[occurrence - 1]
+            words = _words_in(pg, fitz.Rect(target.x0 - 1, target.y0 - 1, target.x1 + 1, target.y1 + 1))
+            if not words:
+                quads = [target]
+        elif rect is not None:
+            words = select_words(doc, page, rect)
+        else:
+            raise PdfError("Indique le texte visé (text) ou une zone (rect).")
+    rects = _line_rects(words) if words else (quads if text else [])
+    if not rects:
+        raise PdfError("Aucun texte sous la zone indiquée.")
+    quads_ = [r.quad for r in rects]
+    a = pg.add_strikeout_annot(quads_) if style == "strikeout" else pg.add_highlight_annot(quads_)
+    a.set_colors(stroke=color(col))
+    if kind == "comment":
+        a.set_opacity(0.6)
+    content = replacement if kind == "replace" else comment
+    a.set_info(content=content or "", subject=_review_subject(kind), title=author)
+    a.update()
+    return a.xref
+
+
+def _annot_quads(a) -> list[fitz.Rect]:
+    v = a.vertices or []
+    return [fitz.Quad(v[i:i + 4]).rect for i in range(0, len(v) - 3, 4)]
+
+
+def _mark_words(pg, a, words=None) -> list:
+    words = words if words is not None else pg.get_text("words", sort=True)
+    out = []
+    for r in _annot_quads(a):
+        out += _words_in(pg, fitz.Rect(r.x0 - 1, r.y0 - 2, r.x1 + 1, r.y1 + 2), words)
+    seen, uniq = set(), []
+    for w in out:
+        k = tuple(w[:4])
+        if k not in seen:
+            seen.add(k)
+            uniq.append(w)
+    return uniq
+
+
+def review_marks(doc, pages: Iterable[int] | None = None, status: str | None = None) -> list[dict]:
+    out = []
+    for p in pages if pages is not None else range(doc.page_count):
+        pg = doc[p]
+        words = None
+        for a in pg.annots() or []:
+            parsed = _parse_subject(a.info.get("subject", ""))
+            if not parsed:
+                continue
+            kind, st = parsed
+            if status and status != "all" and st != status:
+                continue
+            if words is None:
+                words = pg.get_text("words", sort=True)
+            r = a.rect * pg.rotation_matrix
+            r.normalize()
+            item = {"page": p + 1, "id": a.xref, "kind": kind, "kind_fr": REVIEW_KINDS[kind][2], "status": st,
+                    "status_fr": STATUS_FR[st], "author": a.info.get("title", ""), "rect": _rect_list(r)}
+            if kind == "insert":
+                near = _words_in(pg, fitz.Rect(a.rect.x0 - 60, a.rect.y0 - 4, a.rect.x1 + 60, a.rect.y1 + 4), words)
+                item["context"] = words_text(near)
+                item["insert_text"] = a.info.get("content", "")
+            else:
+                item["text"] = words_text(_mark_words(pg, a, words))
+                if kind == "replace":
+                    item["replacement"] = a.info.get("content", "")
+                else:
+                    item["comment"] = a.info.get("content", "")
+            out.append(item)
+    return out
+
+
+def _find_annot(pg, xref):
+    for a in pg.annots() or []:
+        if a.xref == xref:
+            return a
+    return None
+
+
+def set_review_status(doc, page: int, xref: int, status: str) -> None:
+    if status not in REVIEW_STATUSES:
+        raise PdfError(f"Statut inconnu : {status} ({', '.join(REVIEW_STATUSES)})")
+    pg = doc[page]
+    a = _find_annot(pg, xref)
+    parsed = _parse_subject(a.info.get("subject", "")) if a else None
+    if not parsed:
+        raise PdfError(f"Marque de correction {xref} introuvable page {page + 1}.")
+    kind = parsed[0]
+    a.set_info(subject=_review_subject(kind, status))
+    col = REVIEW_KINDS[kind][1] if status == "open" else ("#16a34a" if status == "done" else "#9ca3af")
+    a.set_colors(stroke=color(col))
+    a.set_opacity(0.6 if kind == "comment" and status == "open" else (1.0 if status == "open" else 0.45))
+    a.update()
+
+
+def _span_style(pg, word) -> tuple[float, tuple, fitz.Point | None]:
+    """Taille, couleur et ligne de base du texte d'origine sous un mot."""
+    wr = fitz.Rect(word[:4])
+    try:
+        for b in pg.get_text("dict", clip=wr)["blocks"]:
+            for line in b.get("lines", []):
+                for s in line["spans"]:
+                    if fitz.Rect(s["bbox"]).intersects(wr) and s["text"].strip():
+                        c = s["color"]
+                        rgb = ((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255
+                        return s["size"], rgb, fitz.Point(wr.x0, s["origin"][1])
+    except Exception:  # noqa: BLE001
+        pass
+    h = wr.height
+    return h * 0.8, (0, 0, 0), fitz.Point(wr.x0, wr.y1 - h * 0.22)
+
+
+def _redaction_shifts_text(doc, page: int, rects: list) -> bool:
+    """Teste la suppression sur une copie de la page : True si du texte restant se déplace."""
+    tmp = fitz.open()
+    try:
+        tmp.insert_pdf(doc, from_page=page, to_page=page, annots=False)
+        pg = tmp[0]
+        before = pg.get_text("words")
+        targets = [fitz.Rect(r) for r in rects]
+
+        def removed(w):
+            c = fitz.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2)
+            return any(t.contains(c) for t in targets)
+
+        for r in targets:
+            pg.add_redact_annot(r, fill=False, cross_out=False)
+        pg.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+        after = {(w[4], round(w[1], 1)): w for w in pg.get_text("words")}
+        for w in before:
+            if removed(w):
+                continue
+            a = after.get((w[4], round(w[1], 1)))
+            if a is None or abs(a[0] - w[0]) > 0.3:
+                # le mot a disparu ou bougé : on vérifie qu'aucun mot identique n'est resté en place
+                same = [x for x in pg.get_text("words") if x[4] == w[4] and abs(x[0] - w[0]) <= 0.3
+                        and abs(x[1] - w[1]) <= 0.5]
+                if not same:
+                    return True
+        return False
+    finally:
+        tmp.close()
+
+
+def _background_color(pg, rect: fitz.Rect) -> tuple:
+    """Couleur dominante autour d'une zone (pour masquer proprement sur fond coloré)."""
+    try:
+        r = fitz.Rect(rect.x0 - 2, rect.y0 - 2, rect.x1 + 2, rect.y1 + 2) & pg.rect
+        pix = pg.get_pixmap(clip=r, dpi=36, alpha=False, annots=False)
+        counts: dict[tuple, int] = {}
+        n = pix.n
+        data = pix.samples
+        for i in range(0, len(data) - n + 1, n):
+            key = tuple(data[i:i + 3])
+            counts[key] = counts.get(key, 0) + 1
+        best = max(counts, key=counts.get)
+        return tuple(v / 255 for v in best)
+    except Exception:  # noqa: BLE001
+        return (1, 1, 1)
+
+
+def apply_review_mark(doc, page: int, xref: int) -> dict:
+    """Applique une marque : supprime le texte barré (et écrit le remplacement).
+
+    Méthode « suppression » : le texte est réellement retiré du PDF.
+    Si la suppression ferait bouger le texte voisin (cas de certains PDF), méthode « masquage » :
+    le passage est recouvert de la couleur du fond et le remplacement écrit par-dessus.
+    Le texte n'est jamais « reflué » : la place libérée reste vide (limite du format PDF).
+    """
+    pg = doc[page]
+    a = _find_annot(pg, xref)
+    parsed = _parse_subject(a.info.get("subject", "")) if a else None
+    if not parsed:
+        raise PdfError(f"Marque de correction {xref} introuvable page {page + 1}.")
+    kind = parsed[0]
+    if kind == "comment":
+        set_review_status(doc, page, xref, "done")
+        return {"applied": False, "note": "Commentaire marqué comme traité."}
+    if kind == "insert":
+        raise PdfError("Une insertion ne peut pas être appliquée automatiquement : ajoute le texte "
+                       "(add_text / add_permanent_text) puis marque-la comme traitée.")
+    words = _mark_words(pg, a)
+    if not words:
+        raise PdfError("Le texte visé par cette marque est introuvable.")
+    replacement = a.info.get("content", "") if kind == "replace" else ""
+    size, rgb, origin = _span_style(pg, words[0])
+    rects = [fitz.Rect(w[:4]) for w in words]
+    pg.delete_annot(a)
+    if _redaction_shifts_text(doc, page, rects):
+        method = "masquage"
+        for r in _line_rects(words):
+            bg = _background_color(pg, r)
+            pg.draw_rect(fitz.Rect(r.x0 - 0.5, r.y0, r.x1 + 0.5, r.y1), color=None, fill=bg, overlay=True)
+    else:
+        method = "suppression"
+        for r in rects:
+            pg.add_redact_annot(r, fill=False, cross_out=False)
+        pg.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+    removed = words_text(words)
+    if replacement:
+        # la sélection se fait par mots entiers : on conserve la ponctuation finale d'origine
+        if removed and removed[-1] in ".,;:!?" and replacement[-1:] not in ".,;:!?":
+            replacement += removed[-1]
+        pg.insert_text(origin, replacement, fontsize=size, fontname="helv", color=rgb)
+    return {"applied": True, "method": method, "removed": removed, "inserted": replacement}

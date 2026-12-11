@@ -1,183 +1,269 @@
-"""Icônes dessinées en code (aucun fichier externe nécessaire)."""
+"""Icônes dessinées en code (aucun fichier externe), style trait fin arrondi."""
 from __future__ import annotations
 
 import math
 from functools import lru_cache
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import (QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+                           QPolygonF)
 
-INK = QColor("#37474f")
-ACCENT = QColor("#e53935")
+INK = QColor("#374151")
+RED = QColor("#ef4444")
+ORANGE = QColor("#f59e0b")
+BLUE = QColor("#2563eb")
+VIOLET = QColor("#8b5cf6")
+GREEN = QColor("#16a34a")
+ACCENT = QColor("#4f46e5")
 
 
-def _pen(c=INK, w=2.2):
+def _pen(c=INK, w=2.0):
     p = QPen(c, w)
     p.setCapStyle(Qt.RoundCap)
     p.setJoinStyle(Qt.RoundJoin)
     return p
 
 
-def _arrow_head(p: QPainter, a: QPointF, b: QPointF, size=7, color=INK):
+def _head(p: QPainter, a: QPointF, b: QPointF, size=7, color=INK):
     ang = math.atan2(b.y() - a.y(), b.x() - a.x())
-    pts = [b,
-           QPointF(b.x() - size * math.cos(ang - 0.45), b.y() - size * math.sin(ang - 0.45)),
-           QPointF(b.x() - size * math.cos(ang + 0.45), b.y() - size * math.sin(ang + 0.45))]
+    pts = [b, QPointF(b.x() - size * math.cos(ang - 0.5), b.y() - size * math.sin(ang - 0.5)),
+           QPointF(b.x() - size * math.cos(ang + 0.5), b.y() - size * math.sin(ang + 0.5))]
     p.setBrush(color)
-    p.setPen(_pen(color, 1))
+    p.setPen(_pen(color, 1.2))
     p.drawPolygon(QPolygonF(pts))
+    p.setBrush(Qt.NoBrush)
 
 
+def _text(p, s, txt, size=13, color=INK, bold=True, rect=None, family="Segoe UI"):
+    f = QFont(family)
+    f.setPixelSize(size)
+    f.setBold(bold)
+    p.setFont(f)
+    p.setPen(color)
+    p.drawText(rect or QRectF(0, 0, s, s), Qt.AlignCenter, txt)
+
+
+# --------------------------------------------------------------------------- outils
 def _select(p, s):
-    poly = QPolygonF([QPointF(9, 5), QPointF(9, 25), QPointF(14, 20), QPointF(18, 28), QPointF(21, 27),
-                      QPointF(17, 19), QPointF(24, 19)])
-    p.setPen(_pen(INK, 1.6))
+    poly = QPolygonF([QPointF(9, 5), QPointF(9, 24), QPointF(13.5, 19.5), QPointF(17, 27), QPointF(20, 25.7),
+                      QPointF(16.6, 18.5), QPointF(23, 18.5)])
+    p.setPen(_pen(INK, 1.7))
     p.setBrush(QColor("white"))
     p.drawPolygon(poly)
 
 
 def _hand(p, s):
-    p.setPen(_pen())
-    c = QPointF(16, 16)
-    for dx, dy in ((0, -11), (0, 11), (-11, 0), (11, 0)):
-        b = QPointF(16 + dx, 16 + dy)
-        p.drawLine(c, b)
-        _arrow_head(p, c, b, 6)
-        p.setPen(_pen())
+    p.setPen(_pen(INK, 1.9))
+    p.setBrush(QColor("white"))
+    path = QPainterPath(QPointF(10, 17))
+    path.lineTo(10, 9)
+    path.quadTo(10, 7, 12, 7)
+    path.quadTo(14, 7, 14, 9)
+    path.lineTo(14, 15)
+    path.lineTo(14, 6.5)
+    path.quadTo(14, 4.5, 16, 4.5)
+    path.quadTo(18, 4.5, 18, 6.5)
+    path.lineTo(18, 15)
+    path.lineTo(18, 8)
+    path.quadTo(18, 6, 20, 6)
+    path.quadTo(22, 6, 22, 8)
+    path.lineTo(22, 19)
+    path.quadTo(22, 27, 15.5, 27)
+    path.quadTo(11, 27, 8.5, 22)
+    path.lineTo(6, 17.5)
+    path.quadTo(5.5, 15, 8, 15.5)
+    path.lineTo(10, 17)
+    p.drawPath(path)
 
 
-def _text(p, s):
-    f = QFont("Georgia", 20, QFont.Bold)
-    p.setFont(f)
-    p.setPen(INK)
-    p.drawText(QRectF(0, 0, s, s), Qt.AlignCenter, "T")
+def _textool(p, s):
+    p.setPen(_pen(INK, 2.4))
+    p.drawLine(QPointF(8, 8), QPointF(24, 8))
+    p.drawLine(QPointF(16, 8), QPointF(16, 25))
+    p.setPen(_pen(INK, 1.6))
+    p.drawLine(QPointF(12.5, 25), QPointF(19.5, 25))
 
 
 def _arrow(p, s):
-    p.setPen(_pen(ACCENT, 2.6))
-    a, b = QPointF(6, 26), QPointF(25, 7)
-    p.drawLine(a, QPointF(22, 10))
-    _arrow_head(p, a, b, 9, ACCENT)
+    p.setPen(_pen(RED, 2.4))
+    p.drawLine(QPointF(7, 25), QPointF(22, 10))
+    _head(p, QPointF(7, 25), QPointF(25.5, 6.5), 9, RED)
 
 
 def _line(p, s):
-    p.setPen(_pen(ACCENT, 2.6))
-    p.drawLine(QPointF(6, 26), QPointF(26, 6))
+    p.setPen(_pen(RED, 2.4))
+    p.drawLine(QPointF(7, 25), QPointF(25, 7))
 
 
 def _rect(p, s):
-    p.setPen(_pen(ACCENT, 2.4))
+    p.setPen(_pen(RED, 2.2))
     p.setBrush(Qt.NoBrush)
-    p.drawRect(QRectF(5, 8, 22, 16))
+    p.drawRoundedRect(QRectF(6, 9, 20, 15), 2, 2)
 
 
 def _ellipse(p, s):
-    p.setPen(_pen(ACCENT, 2.4))
+    p.setPen(_pen(RED, 2.2))
     p.setBrush(Qt.NoBrush)
-    p.drawEllipse(QRectF(4, 7, 24, 18))
+    p.drawEllipse(QRectF(5, 8, 22, 16))
 
 
 def _freehand(p, s):
-    path = QPainterPath(QPointF(4, 22))
-    path.cubicTo(QPointF(10, 2), QPointF(14, 30), QPointF(20, 12))
-    path.cubicTo(QPointF(23, 5), QPointF(27, 12), QPointF(28, 18))
-    p.setPen(_pen(ACCENT, 2.4))
+    path = QPainterPath(QPointF(5, 21))
+    path.cubicTo(QPointF(9, 6), QPointF(13, 28), QPointF(18, 13))
+    path.cubicTo(QPointF(21, 5), QPointF(26, 10), QPointF(27, 17))
+    p.setPen(_pen(RED, 2.3))
     p.setBrush(Qt.NoBrush)
     p.drawPath(path)
 
 
 def _highlight(p, s):
-    p.fillRect(QRectF(4, 11, 24, 10), QColor(255, 235, 59, 220))
-    p.setPen(_pen(INK, 1.6))
-    p.drawLine(QPointF(6, 16), QPointF(26, 16))
-    p.drawLine(QPointF(6, 26), QPointF(20, 26))
-    p.drawLine(QPointF(6, 6), QPointF(22, 6))
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(253, 224, 71, 230))
+    p.drawRoundedRect(QRectF(5, 11, 22, 10), 2, 2)
+    p.setPen(_pen(INK, 1.7))
+    p.drawLine(QPointF(8, 16), QPointF(24, 16))
+    p.setPen(_pen(QColor("#9ca3af"), 1.7))
+    p.drawLine(QPointF(8, 6.5), QPointF(20, 6.5))
+    p.drawLine(QPointF(8, 25.5), QPointF(17, 25.5))
 
 
 def _note(p, s):
-    p.setPen(_pen(QColor("#9e7d00"), 1.6))
-    p.setBrush(QColor("#ffe066"))
-    poly = QPolygonF([QPointF(6, 5), QPointF(26, 5), QPointF(26, 20), QPointF(19, 27), QPointF(6, 27)])
+    p.setPen(_pen(QColor("#a16207"), 1.5))
+    p.setBrush(QColor("#fde68a"))
+    poly = QPolygonF([QPointF(6, 6), QPointF(26, 6), QPointF(26, 20), QPointF(20, 26), QPointF(6, 26)])
     p.drawPolygon(poly)
-    p.drawLine(QPointF(10, 11), QPointF(22, 11))
-    p.drawLine(QPointF(10, 16), QPointF(20, 16))
+    p.drawLine(QPointF(10, 12), QPointF(22, 12))
+    p.drawLine(QPointF(10, 17), QPointF(18, 17))
 
 
 def _image(p, s):
-    p.setPen(_pen(INK, 1.8))
-    p.setBrush(QColor("#e3f2fd"))
-    p.drawRect(QRectF(4, 6, 24, 20))
-    p.setBrush(QColor("#43a047"))
+    p.setPen(_pen(INK, 1.7))
+    p.setBrush(QColor("#eff6ff"))
+    p.drawRoundedRect(QRectF(5, 7, 22, 18), 2.5, 2.5)
     p.setPen(Qt.NoPen)
-    p.drawPolygon(QPolygonF([QPointF(6, 24), QPointF(14, 14), QPointF(19, 20), QPointF(22, 17), QPointF(27, 24)]))
-    p.setBrush(QColor("#fb8c00"))
-    p.drawEllipse(QRectF(19, 9, 5, 5))
+    p.setBrush(QColor("#22c55e"))
+    p.drawPolygon(QPolygonF([QPointF(7, 23.5), QPointF(13.5, 15), QPointF(18, 20), QPointF(21, 17),
+                             QPointF(25.5, 23.5)]))
+    p.setBrush(QColor("#f59e0b"))
+    p.drawEllipse(QRectF(19, 10, 4.5, 4.5))
 
 
 def _eraser(p, s):
     p.save()
     p.translate(16, 16)
     p.rotate(-40)
-    p.setPen(_pen(INK, 1.6))
-    p.setBrush(QColor("#f48fb1"))
+    p.setPen(_pen(INK, 1.5))
+    p.setBrush(QColor("#fda4af"))
     p.drawRoundedRect(QRectF(-11, -6, 14, 12), 2, 2)
     p.setBrush(QColor("white"))
     p.drawRoundedRect(QRectF(3, -6, 9, 12), 2, 2)
     p.restore()
+    p.setPen(_pen(QColor("#9ca3af"), 1.4))
+    p.drawLine(QPointF(14, 27), QPointF(27, 27))
 
 
+# --------------------------------------------------------------------------- correction
+def _strike(p, s):
+    _text(p, s, "abc", 14, INK, True)
+    p.setPen(_pen(RED, 2.4))
+    p.drawLine(QPointF(4, 17), QPointF(28, 15))
+
+
+def _replace(p, s):
+    _text(p, s, "ab", 12, INK, True, QRectF(0, 0, s, 16))
+    p.setPen(_pen(ORANGE, 2.2))
+    p.drawLine(QPointF(7, 8.5), QPointF(25, 8.5))
+    p.setPen(_pen(ORANGE, 1.8))
+    path = QPainterPath(QPointF(9, 18))
+    path.quadTo(9, 25, 16, 25)
+    p.setBrush(Qt.NoBrush)
+    p.drawPath(path)
+    _head(p, QPointF(14, 25), QPointF(19, 25), 5, ORANGE)
+    _text(p, s, "xy", 10, ORANGE, True, QRectF(18, 18, 14, 13))
+
+
+def _insert(p, s):
+    p.setPen(_pen(QColor("#9ca3af"), 1.8))
+    p.drawLine(QPointF(5, 22), QPointF(13, 22))
+    p.drawLine(QPointF(19, 22), QPointF(27, 22))
+    p.setPen(_pen(BLUE, 2.4))
+    p.drawLine(QPointF(10, 27), QPointF(16, 17))
+    p.drawLine(QPointF(16, 17), QPointF(22, 27))
+    _text(p, s, "+", 15, BLUE, True, QRectF(9, 1, 14, 14))
+
+
+def _comment(p, s):
+    p.setPen(_pen(VIOLET, 1.8))
+    p.setBrush(QColor("#ede9fe"))
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(4, 5, 24, 17), 4, 4)
+    tail = QPainterPath(QPointF(10, 21))
+    tail.lineTo(9, 27.5)
+    tail.lineTo(16, 21.5)
+    p.drawPath(path.united(tail))
+    p.setPen(_pen(VIOLET, 1.6))
+    p.drawLine(QPointF(9, 11), QPointF(23, 11))
+    p.drawLine(QPointF(9, 16), QPointF(19, 16))
+
+
+# --------------------------------------------------------------------------- actions
 def _curve_arrow(p, s, flip=False):
     p.save()
     if flip:
         p.translate(s, 0)
         p.scale(-1, 1)
-    path = QPainterPath(QPointF(25, 24))
-    path.cubicTo(QPointF(27, 10), QPointF(14, 6), QPointF(8, 14))
-    p.setPen(_pen(INK, 2.4))
+    path = QPainterPath(QPointF(25, 23))
+    path.cubicTo(QPointF(26, 10), QPointF(14, 7), QPointF(8.5, 14))
+    p.setPen(_pen(INK, 2.1))
     p.setBrush(Qt.NoBrush)
     p.drawPath(path)
-    _arrow_head(p, QPointF(12, 9), QPointF(7, 16), 8)
+    _head(p, QPointF(12, 9.5), QPointF(7, 16), 7.5)
     p.restore()
 
 
 def _zoom(p, s, plus=True):
-    p.setPen(_pen(INK, 2.4))
+    p.setPen(_pen(INK, 2.0))
     p.setBrush(Qt.NoBrush)
     p.drawEllipse(QRectF(5, 5, 16, 16))
-    p.drawLine(QPointF(19, 19), QPointF(27, 27))
-    p.drawLine(QPointF(9, 13), QPointF(17, 13))
+    p.drawLine(QPointF(19, 19), QPointF(26.5, 26.5))
+    p.drawLine(QPointF(9.5, 13), QPointF(16.5, 13))
     if plus:
-        p.drawLine(QPointF(13, 9), QPointF(13, 17))
+        p.drawLine(QPointF(13, 9.5), QPointF(13, 16.5))
 
 
-def _page(p, x=8, y=4, w=17, h=23, fill="white"):
-    p.setPen(_pen(INK, 1.6))
+def _doc(p, x=8, y=4, w=17, h=23, fill="white", pen=INK):
+    p.setPen(_pen(pen, 1.6))
     p.setBrush(QColor(fill))
-    p.drawRect(QRectF(x, y, w, h))
+    fold = 5
+    poly = QPolygonF([QPointF(x, y), QPointF(x + w - fold, y), QPointF(x + w, y + fold), QPointF(x + w, y + h),
+                      QPointF(x, y + h)])
+    p.drawPolygon(poly)
 
 
 def _open(p, s):
-    p.setPen(_pen(QColor("#b26a00"), 1.6))
-    p.setBrush(QColor("#ffca28"))
-    p.drawPolygon(QPolygonF([QPointF(3, 8), QPointF(12, 8), QPointF(14, 11), QPointF(28, 11),
+    p.setPen(_pen(QColor("#b45309"), 1.5))
+    p.setBrush(QColor("#fbbf24"))
+    p.drawPolygon(QPolygonF([QPointF(3, 8), QPointF(12, 8), QPointF(14.5, 11), QPointF(28, 11),
                              QPointF(28, 26), QPointF(3, 26)]))
+    p.setBrush(QColor("#fcd34d"))
+    p.drawPolygon(QPolygonF([QPointF(3, 26), QPointF(7, 15), QPointF(30, 15), QPointF(28, 26)]))
 
 
 def _save(p, s):
-    p.setPen(_pen(QColor("#1565c0"), 1.6))
-    p.setBrush(QColor("#42a5f5"))
-    p.drawRoundedRect(QRectF(5, 5, 22, 22), 2, 2)
+    p.setPen(_pen(ACCENT, 1.6))
+    p.setBrush(QColor("#c7d2fe"))
+    p.drawRoundedRect(QRectF(5, 5, 22, 22), 3, 3)
     p.setBrush(QColor("white"))
-    p.drawRect(QRectF(10, 5, 12, 8))
-    p.drawRect(QRectF(9, 17, 14, 10))
+    p.drawRect(QRectF(10, 5, 12, 7.5))
+    p.drawRoundedRect(QRectF(9, 16.5, 14, 10.5), 1.5, 1.5)
 
 
 def _merge(p, s):
-    _page(p, 3, 3, 12, 16)
-    _page(p, 17, 3, 12, 16)
-    p.setPen(_pen(ACCENT, 2.2))
-    p.drawLine(QPointF(9, 21), QPointF(14, 27))
-    p.drawLine(QPointF(23, 21), QPointF(18, 27))
+    _doc(p, 3, 3, 12, 16)
+    _doc(p, 17, 3, 12, 16)
+    p.setPen(_pen(ACCENT, 2.1))
+    p.drawLine(QPointF(9, 21), QPointF(15, 27.5))
+    p.drawLine(QPointF(23, 21), QPointF(17, 27.5))
 
 
 def _rotate(p, s, left=False):
@@ -185,49 +271,94 @@ def _rotate(p, s, left=False):
     if left:
         p.translate(s, 0)
         p.scale(-1, 1)
-    p.setPen(_pen(INK, 2.4))
+    p.setPen(_pen(INK, 2.1))
     p.setBrush(Qt.NoBrush)
     p.drawArc(QRectF(6, 6, 20, 20), 120 * 16, -270 * 16)
-    _arrow_head(p, QPointF(9, 22), QPointF(6, 15), 8)
+    _head(p, QPointF(9, 22), QPointF(6, 15), 7)
     p.restore()
 
 
 def _trash(p, s):
-    p.setPen(_pen(INK, 1.8))
-    p.setBrush(QColor("#ef9a9a"))
-    p.drawRect(QRectF(9, 10, 14, 17))
+    p.setPen(_pen(INK, 1.7))
+    p.setBrush(QColor("#fecaca"))
+    p.drawRoundedRect(QRectF(9, 10, 14, 17), 2, 2)
     p.drawLine(QPointF(6, 9), QPointF(26, 9))
-    p.drawLine(QPointF(13, 6), QPointF(19, 6))
+    p.drawLine(QPointF(13, 5.5), QPointF(19, 5.5))
+    p.drawLine(QPointF(13.5, 14), QPointF(13.5, 23))
+    p.drawLine(QPointF(18.5, 14), QPointF(18.5, 23))
 
 
 def _plug(p, s):
-    p.setPen(_pen(QColor("#6d4c41"), 2.2))
-    p.setBrush(QColor("#d7a86e"))
+    p.setPen(_pen(ACCENT, 2.0))
+    p.setBrush(QColor("#e0e7ff"))
     p.drawRoundedRect(QRectF(8, 10, 16, 11), 3, 3)
-    p.drawLine(QPointF(12, 10), QPointF(12, 4))
-    p.drawLine(QPointF(20, 10), QPointF(20, 4))
+    p.drawLine(QPointF(12, 10), QPointF(12, 4.5))
+    p.drawLine(QPointF(20, 10), QPointF(20, 4.5))
     p.drawLine(QPointF(16, 21), QPointF(16, 28))
 
 
-def _app(p, s):
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor("#d32f2f"))
-    p.drawRoundedRect(QRectF(1, 1, s - 2, s - 2), s * 0.2, s * 0.2)
+def _export(p, s):
+    _image(p, s)
+    p.setPen(_pen(ACCENT, 2.3))
+    p.drawLine(QPointF(22, 30), QPointF(22, 21))
+    _head(p, QPointF(22, 26), QPointF(22, 18.5), 7, ACCENT)
+
+
+def _review(p, s):
+    p.setPen(_pen(INK, 1.6))
     p.setBrush(QColor("white"))
-    p.drawRect(QRectF(s * 0.27, s * 0.18, s * 0.46, s * 0.62))
-    p.setPen(_pen(QColor("#d32f2f"), max(1.0, s * 0.05)))
+    p.drawRoundedRect(QRectF(6, 6, 20, 22), 2.5, 2.5)
+    p.setBrush(QColor("#e0e7ff"))
+    p.drawRoundedRect(QRectF(11, 3.5, 10, 5), 1.5, 1.5)
+    p.setPen(_pen(RED, 1.8))
+    p.drawLine(QPointF(10, 14), QPointF(22, 14))
+    p.setPen(_pen(GREEN, 2.2))
+    p.drawLine(QPointF(10, 21), QPointF(13, 24))
+    p.drawLine(QPointF(13, 24), QPointF(19, 18))
+
+
+def _pages(p, s):
+    _doc(p, 11, 3, 15, 20, "#e5e7eb")
+    _doc(p, 6, 8, 15, 20)
+
+
+def _images_pdf(p, s):
+    _doc(p, 9, 4, 18, 24)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#22c55e"))
+    p.drawPolygon(QPolygonF([QPointF(12, 22), QPointF(16, 15), QPointF(19, 19), QPointF(21, 17), QPointF(24, 22)]))
+    p.setBrush(QColor("#f59e0b"))
+    p.drawEllipse(QRectF(19.5, 9, 4, 4))
+
+
+def _app(p, s):
+    g = QLinearGradient(0, 0, s, s)
+    g.setColorAt(0, QColor("#6366f1"))
+    g.setColorAt(1, QColor("#a855f7"))
+    p.setPen(Qt.NoPen)
+    p.setBrush(QBrush(g))
+    p.drawRoundedRect(QRectF(1, 1, s - 2, s - 2), s * 0.24, s * 0.24)
+    p.setBrush(QColor("white"))
+    x, y, w, h, fold = s * 0.27, s * 0.18, s * 0.46, s * 0.62, s * 0.14
+    p.drawPolygon(QPolygonF([QPointF(x, y), QPointF(x + w - fold, y), QPointF(x + w, y + fold),
+                             QPointF(x + w, y + h), QPointF(x, y + h)]))
+    p.setPen(_pen(QColor("#6366f1"), max(1.0, s * 0.045)))
     for i in range(3):
-        y = s * (0.32 + i * 0.12)
-        p.drawLine(QPointF(s * 0.35, y), QPointF(s * 0.65, y))
+        yy = s * (0.40 + i * 0.11)
+        p.drawLine(QPointF(s * 0.35, yy), QPointF(s * (0.65 if i < 2 else 0.55), yy))
+    p.setPen(_pen(QColor("#ef4444"), max(1.2, s * 0.06)))
+    p.drawLine(QPointF(s * 0.33, s * 0.62), QPointF(s * 0.70, s * 0.36))
 
 
 DRAWERS = {
-    "select": _select, "hand": _hand, "text": _text, "arrow": _arrow, "line": _line, "rect": _rect,
+    "select": _select, "hand": _hand, "text": _textool, "arrow": _arrow, "line": _line, "rect": _rect,
     "ellipse": _ellipse, "freehand": _freehand, "highlight": _highlight, "note": _note, "image": _image,
-    "eraser": _eraser, "undo": _curve_arrow, "redo": lambda p, s: _curve_arrow(p, s, True),
+    "eraser": _eraser, "strike": _strike, "replace": _replace, "insert": _insert, "comment": _comment,
+    "undo": _curve_arrow, "redo": lambda p, s: _curve_arrow(p, s, True),
     "zoom_in": _zoom, "zoom_out": lambda p, s: _zoom(p, s, False), "open": _open, "save": _save,
     "merge": _merge, "rotate_right": _rotate, "rotate_left": lambda p, s: _rotate(p, s, True),
-    "delete": _trash, "mcp": _plug, "app": _app,
+    "delete": _trash, "mcp": _plug, "app": _app, "export": _export, "review": _review, "pages": _pages,
+    "images_pdf": _images_pdf,
 }
 
 
@@ -239,6 +370,7 @@ def icon(name: str) -> QIcon:
         pm.fill(Qt.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
         p.scale(size / 32, size / 32)
         DRAWERS[name](p, 32)
         p.end()
@@ -261,14 +393,26 @@ def color_swatch(c: QColor | None, size: int = 20) -> QIcon:
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
-    p.setPen(QPen(QColor("#555"), 1))
+    p.setPen(QPen(QColor("#d1d5db"), 1))
     if c is None:
         p.setBrush(QColor("white"))
-        p.drawRect(1, 1, size - 3, size - 3)
-        p.setPen(QPen(QColor("#e53935"), 2))
-        p.drawLine(2, size - 2, size - 2, 2)
+        p.drawRoundedRect(QRectF(1.5, 1.5, size - 3, size - 3), 4, 4)
+        p.setPen(QPen(QColor("#ef4444"), 2))
+        p.drawLine(4, size - 4, size - 4, 4)
     else:
         p.setBrush(QBrush(c))
-        p.drawRect(1, 1, size - 3, size - 3)
+        p.drawRoundedRect(QRectF(1.5, 1.5, size - 3, size - 3), 4, 4)
     p.end()
     return QIcon(pm)
+
+
+def dot(color: str, size: int = 10) -> QPixmap:
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(color))
+    p.drawEllipse(0, 0, size, size)
+    p.end()
+    return pm

@@ -30,6 +30,11 @@ images) qui fonctionnent sur des fichiers OU en direct dans l'application PDUtil
   rien n'est écrit sur disque avant app_save). Avec `path`, le fichier est modifié (ou copié vers `output`).
 - Couleurs : "#ff0000", "red"/"rouge", "blue"/"bleu", "yellow"/"jaune", "none" pour transparent.
 - Après une annotation, vérifie avec render_page ; corrige avec move_annotation / delete_annotation / app_undo.
+- MODE CORRECTION : l'utilisateur marque dans l'appli ce qu'il veut supprimer (barré rouge), remplacer
+  (barré orange + nouveau texte), insérer (signe ^ bleu) ou commenter (surlignage violet). Lis ces demandes
+  avec get_review (texte visé + remplacement/commentaire), applique-les (apply_review, ou tes propres
+  modifications) puis marque-les traitées avec set_review_status. Tu peux aussi proposer tes corrections
+  avec add_review. app_wait_for_changes attend que l'utilisateur modifie quelque chose dans l'appli.
 """
 
 mcp = MCPServer("pdutil", instructions=INSTRUCTIONS, version=__version__)
@@ -43,7 +48,7 @@ def _norm(p: str | None) -> str | None:
     return os.path.abspath(os.path.expanduser(os.path.expandvars(p)))
 
 
-def _exec(name: str, path: str | None = None, output: str | None = None, **params) -> Any:
+def _exec(name: str, path: str | None = None, output: str | None = None, /, **params) -> Any:
     params = {k: v for k, v in params.items() if v is not None}
     path, output = _norm(path), _norm(output)
     for key in ("image", "source", "output_dir"):
@@ -206,6 +211,75 @@ def render_page(page: int = 1, zoom: float = 1.0, clip: list[float] | None = Non
     except (PdfError, bridge.BridgeError) as e:
         raise ToolError(str(e)) from e
     return Image(data=data, format="png")
+
+
+@mcp.tool()
+def export_page_image(output: str, pages: Pages = 1, dpi: float = 150, path: str | None = None) -> dict:
+    """Enregistre une ou plusieurs pages en image (.png ou .jpg selon l'extension de output).
+    Plusieurs pages -> fichiers <nom>_p<N>.<ext>. dpi : 72 (écran), 150 (défaut), 300 (impression)."""
+    return _exec("export_page_image", path, output=output, pages=pages, dpi=dpi)
+
+
+# =========================================================================== mode correction
+@mcp.tool()
+def get_review(pages: Pages = None, status: str = "open", path: str | None = None) -> list:
+    """Liste les demandes de correction (mode correction) : kind = delete (texte à supprimer),
+    replace (texte -> replacement), insert (insert_text à insérer, context = texte autour), comment.
+    status : open (défaut), done, rejected ou all."""
+    return _exec("get_review", path, pages=pages, status=status)
+
+
+@mcp.tool()
+def add_review(page: int, kind: str, text: str | None = None, occurrence: int = 1, rect: list[float] | None = None,
+               x: float | None = None, y: float | None = None, after_text: str | None = None,
+               replacement: str | None = None, comment: str | None = None, relative: bool = False,
+               path: str | None = None, output: str | None = None) -> dict:
+    """Ajoute une marque de correction (proposition visible par l'utilisateur).
+    kind : delete | replace (avec replacement) | comment (avec comment) sur `text` (n-ième occurrence)
+    ou sur les mots de `rect` ; insert (texte dans replacement) au point x,y ou après `after_text`."""
+    return _exec("add_review", path, output, page=page, kind=kind, text=text, occurrence=occurrence, rect=rect,
+                 x=x, y=y, after_text=after_text, replacement=replacement, comment=comment, relative=relative)
+
+
+@mcp.tool()
+def set_review_status(page: int, id: int, status: str = "done", path: str | None = None,  # noqa: A002
+                      output: str | None = None) -> dict:
+    """Change le statut d'une marque de correction : open, done (traitée, verte) ou rejected (grise)."""
+    return _exec("set_review_status", path, output, page=page, id=id, status=status)
+
+
+@mcp.tool()
+def apply_review(page: int | None = None, id: int | None = None, pages: Pages = None,  # noqa: A002
+                 path: str | None = None, output: str | None = None) -> dict:
+    """Applique réellement les corrections : le texte barré est supprimé du PDF et, pour un
+    remplacement, le nouveau texte est écrit à sa place (même taille et couleur, police Helvetica).
+    Une marque précise (page + id) ou toutes les suppressions/remplacements ouverts des pages.
+    Le texte autour n'est pas décalé (limite du PDF) : vérifie avec render_page."""
+    return _exec("apply_review", path, output, page=page, id=id, pages=pages)
+
+
+@mcp.tool()
+def app_wait_for_changes(since_revision: int | None = None, timeout: float = 120,
+                         only_user: bool = True) -> dict:
+    """Attend que le document ouvert dans l'appli change (par défaut : modification faite par
+    l'utilisateur), jusqu'à `timeout` secondes (max 600). Renvoie la nouvelle révision, la liste des
+    changements et le nombre de corrections ouvertes. Passe since_revision (champ revision de
+    app_status) pour ne rien rater entre deux appels."""
+    timeout = max(1.0, min(float(timeout), 600.0))
+    try:
+        if since_revision is None:
+            since_revision = bridge.call("changes", {"since": 10**12})["revision"]
+        deadline = time.time() + timeout
+        while True:
+            res = bridge.call("changes", {"since": since_revision})
+            ch = [c for c in res["changes"] if not only_user or c["source"] == "user"]
+            if ch or time.time() >= deadline:
+                res["changes"] = ch
+                res["timed_out"] = not ch
+                return res
+            time.sleep(0.5)
+    except bridge.BridgeError as e:
+        raise ToolError(str(e)) from e
 
 
 # =========================================================================== fichiers

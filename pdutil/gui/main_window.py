@@ -9,19 +9,26 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import (QApplication, QComboBox, QDockWidget, QFileDialog, QInputDialog, QLabel,
-                               QMainWindow, QMenu, QMessageBox, QProgressDialog, QToolBar)
+                               QMainWindow, QMenu, QMessageBox, QProgressDialog, QSizePolicy, QStackedWidget,
+                               QToolBar, QToolButton, QWidget)
 
 from .. import APP_NAME, __version__, bridge, core, paths, updater
 from .dialogs import PDF_FILTER, McpDialog, MergeDialog, about_text
-from .icons import icon
+from .icons import app_pixmap, dot, icon
 from .model import DocModel
+from .review_panel import ReviewPanel
 from .thumbs import ThumbList
 from .viewer import IMAGE_FILTER, PageView
+from .welcome import Welcome
 from .widgets import TOOL_NAMES, PropsBar
 
-TOOL_KEYS = [("select", "V"), ("hand", "H"), ("text", "T"), ("arrow", "A"), ("line", "L"), ("rect", "R"),
-             ("ellipse", "E"), ("freehand", "D"), ("highlight", "U"), ("note", "N"), ("image", "I"),
-             ("eraser", "X")]
+TOOL_GROUPS = [
+    [("select", "V"), ("hand", "H")],
+    [("text", "T"), ("arrow", "A"), ("line", "L"), ("rect", "R"), ("ellipse", "E"), ("freehand", "D"),
+     ("highlight", "U"), ("note", "N"), ("image", "I"), ("eraser", "X")],
+    [("strike", "B"), ("replace", "M"), ("insert", "K"), ("comment", "C")],
+]
+TOOL_KEYS = [t for g in TOOL_GROUPS for t in g]
 
 
 class Invoker(QObject):
@@ -66,10 +73,15 @@ class MainWindow(QMainWindow):
         self.props = PropsBar(self)
         self.view = PageView(self.model, self.props, self)
         self.thumbs = ThumbList(self.model, self)
-        self.setCentralWidget(self.view)
+        self.welcome = Welcome(self)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.welcome)
+        self.stack.addWidget(self.view)
+        self.setCentralWidget(self.stack)
         self.setAcceptDrops(True)
-        self.resize(1280, 860)
+        self.resize(1360, 880)
         self.setWindowIcon(icon("app"))
+        self.setDockOptions(QMainWindow.AnimatedDocks)
 
         dock = QDockWidget("Pages", self)
         dock.setObjectName("pages")
@@ -77,6 +89,22 @@ class MainWindow(QMainWindow):
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetClosable)
         self.addDockWidget(Qt.LeftDockWidgetArea, dock)
         self.pages_dock = dock
+
+        self.review = ReviewPanel(self.model, self)
+        rdock = QDockWidget("Corrections", self)
+        rdock.setObjectName("review")
+        rdock.setWidget(self.review)
+        rdock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetClosable)
+        rdock.setMinimumWidth(300)
+        self.addDockWidget(Qt.RightDockWidgetArea, rdock)
+        self.review_dock = rdock
+        self.review.activated.connect(self._goto_mark)
+
+        self.welcome.openRequested.connect(self.open_dialog)
+        self.welcome.mergeRequested.connect(self.merge_dialog)
+        self.welcome.imagesRequested.connect(self.pdf_from_images)
+        self.welcome.mcpRequested.connect(self.mcp_dialog)
+        self.welcome.recentRequested.connect(self.open_path)
 
         self._build_actions()
         self._build_menus()
@@ -92,6 +120,7 @@ class MainWindow(QMainWindow):
         self.thumbs.filesDropped.connect(self._on_files_dropped_thumbs)
         self.thumbs.contextRequested.connect(self._thumb_menu)
         self.set_tool("select")
+        self.resizeDocks([self.pages_dock, self.review_dock], [175, 320], Qt.Horizontal)
         self._update_state()
 
         # pont MCP
@@ -99,11 +128,14 @@ class MainWindow(QMainWindow):
         self.bridge = bridge.BridgeServer(lambda m, p: self.invoker.call(lambda: self._bridge(m, p)))
         try:
             port = self.bridge.start()
-            self.bridge_label.setText(f"MCP : prêt (port {port})")
             self.bridge_port = port
+            self.mcp_chip.setIcon(dot("#22c55e"))
+            self.mcp_chip.setText("Claude : prêt")
+            self.mcp_chip.setToolTip(f"Serveur MCP joignable (pont local, port {port}).\nClique pour connecter Claude.")
         except OSError as e:
-            self.bridge_label.setText("MCP : indisponible")
             self.bridge_port = None
+            self.mcp_chip.setIcon(dot("#ef4444"))
+            self.mcp_chip.setText("Claude : indisponible")
             self.statusBar().showMessage(f"Pont MCP indisponible : {e}", 8000)
 
         QTimer.singleShot(2500, lambda: self.check_updates(manual=False))
@@ -128,7 +160,9 @@ class MainWindow(QMainWindow):
         self.a_close = A("&Fermer le document", self.close_doc, "Ctrl+W")
         self.a_merge = A("&Fusionner des PDF…", self.merge_dialog, "Ctrl+M", "merge",
                          "Fusionner plusieurs PDF / images en un seul fichier")
-        self.a_from_images = A("Créer un PDF depuis des &images…", self.pdf_from_images)
+        self.a_from_images = A("Créer un PDF depuis des &images…", self.pdf_from_images, None, "images_pdf")
+        self.a_export_img = A("E&xporter la page en image…", self.export_image, "Ctrl+Shift+E", "export",
+                              "Enregistrer la page courante (ou les pages sélectionnées) en PNG / JPG")
         self.a_quit = A("&Quitter", self.close, "Ctrl+Q")
         self.a_undo = A("&Annuler", self.undo, QKeySequence.Undo, "undo")
         self.a_redo = A("&Rétablir", self.redo, "Ctrl+Y", "redo")
@@ -161,6 +195,7 @@ class MainWindow(QMainWindow):
         self.tool_actions: dict[str, QAction] = {}
         for t, key in TOOL_KEYS:
             a = QAction(icon(t), TOOL_NAMES[t], self)
+            a.setStatusTip(TOOL_NAMES[t])
             a.setCheckable(True)
             a.setShortcut(QKeySequence(key))
             a.setToolTip(f"{TOOL_NAMES[t]} ({key})")
@@ -179,7 +214,7 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addActions([self.a_save, self.a_save_as])
         m.addSeparator()
-        m.addActions([self.a_merge, self.a_from_images, self.a_split])
+        m.addActions([self.a_merge, self.a_from_images, self.a_split, self.a_export_img])
         m.addSeparator()
         m.addActions([self.a_close, self.a_quit])
         m = mb.addMenu("&Édition")
@@ -194,60 +229,105 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addActions([self.a_rot_l, self.a_rot_r, self.a_move_up, self.a_move_down])
         m = mb.addMenu("&Annotations")
-        m.addActions(list(self.tool_actions.values()))
+        for t, _ in TOOL_GROUPS[0] + TOOL_GROUPS[1]:
+            m.addAction(self.tool_actions[t])
         m.addSeparator()
         m.addActions([self.a_clear_page, self.a_flatten])
+        m = mb.addMenu("&Correction")
+        for t, _ in TOOL_GROUPS[2]:
+            m.addAction(self.tool_actions[t])
+        m.addSeparator()
+        m.addAction(self.review_dock.toggleViewAction())
         m = mb.addMenu("&Affichage")
         m.addActions([self.a_zoom_in, self.a_zoom_out, self.a_fit_w, self.a_fit_p, self.a_100])
         m.addSeparator()
         m.addAction(self.pages_dock.toggleViewAction())
+        m.addAction(self.review_dock.toggleViewAction())
         m = mb.addMenu("&Aide")
         m.addActions([self.a_mcp, self.a_update, self.a_about])
 
     def _build_toolbars(self):
         tb = QToolBar("Principal", self)
-        tb.setObjectName("main")
-        tb.setIconSize(QSize(22, 22))
+        tb.setObjectName("header")
+        tb.setMovable(False)
+        tb.setIconSize(QSize(20, 20))
         tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        tb.addActions([self.a_open, self.a_save, self.a_merge])
+        logo = QLabel()
+        logo.setPixmap(app_pixmap(56))
+        logo.setScaledContents(True)
+        logo.setFixedSize(26, 26)
+        tb.addWidget(logo)
+        name = QLabel("PDUtil")
+        name.setObjectName("brand")
+        tb.addWidget(name)
         tb.addSeparator()
-        for a in (self.a_undo, self.a_redo, self.a_zoom_out):
+        for a, short in ((self.a_open, "Ouvrir"), (self.a_save, "Enregistrer"), (self.a_merge, "Fusionner"),
+                         (self.a_export_img, "Image")):
+            a.setIconText(short)
             tb.addAction(a)
+        tb.addSeparator()
+        icon_only = [self.a_undo, self.a_redo, self.a_zoom_out]
+        tb.addActions([self.a_undo, self.a_redo])
+        tb.addSeparator()
+        tb.addAction(self.a_zoom_out)
         self.zoom_combo = QComboBox()
         self.zoom_combo.setEditable(True)
         self.zoom_combo.addItems(["50 %", "75 %", "100 %", "125 %", "150 %", "200 %", "300 %", "Largeur", "Page"])
-        self.zoom_combo.setMinimumWidth(95)
+        self.zoom_combo.setMinimumWidth(92)
         self.zoom_combo.activated.connect(self._zoom_combo_changed)
         self.zoom_combo.lineEdit().returnPressed.connect(self._zoom_combo_changed)
         tb.addWidget(self.zoom_combo)
         tb.addAction(self.a_zoom_in)
         tb.addSeparator()
         tb.addActions([self.a_rot_l, self.a_rot_r, self.a_delete_pages])
-        tb.addSeparator()
-        tb.addAction(self.a_mcp)
-        for a in (self.a_undo, self.a_redo, self.a_zoom_out, self.a_zoom_in, self.a_rot_l, self.a_rot_r,
-                  self.a_delete_pages):
+        icon_only += [self.a_zoom_in, self.a_rot_l, self.a_rot_r, self.a_delete_pages]
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        tb.addWidget(spacer)
+        self.review_dock.toggleViewAction().setIcon(icon("review"))
+        self.pages_dock.toggleViewAction().setIcon(icon("pages"))
+        self.review_btn = QToolButton()
+        self.review_btn.setDefaultAction(self.review_dock.toggleViewAction())
+        self.review_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.review_btn.setObjectName("reviewBtn")
+        tb.addWidget(self.review_btn)
+        self.mcp_chip = QToolButton()
+        self.mcp_chip.setObjectName("chip")
+        self.mcp_chip.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.mcp_chip.setIconSize(QSize(10, 10))
+        self.mcp_chip.setCursor(Qt.PointingHandCursor)
+        self.mcp_chip.clicked.connect(self.mcp_dialog)
+        tb.addWidget(self.mcp_chip)
+        for a in icon_only:
             w = tb.widgetForAction(a)
             if w:
                 w.setToolButtonStyle(Qt.ToolButtonIconOnly)
-        self.addToolBar(tb)
+        self.addToolBar(Qt.TopToolBarArea, tb)
 
-        tools = QToolBar("Outils", self)
-        tools.setObjectName("tools")
-        tools.setIconSize(QSize(24, 24))
-        tools.addActions(list(self.tool_actions.values()))
         self.addToolBarBreak()
-        self.addToolBar(tools)
         self.props.setObjectName("props")
-        self.addToolBar(self.props)
+        self.props.setMovable(False)
+        self.addToolBar(Qt.TopToolBarArea, self.props)
+
+        rail = QToolBar("Outils", self)
+        rail.setObjectName("rail")
+        rail.setMovable(False)
+        rail.setOrientation(Qt.Vertical)
+        rail.setIconSize(QSize(20, 20))
+        for gi, group in enumerate(TOOL_GROUPS):
+            if gi:
+                rail.addSeparator()
+            for t, _ in group:
+                rail.addAction(self.tool_actions[t])
+        self.addToolBar(Qt.LeftToolBarArea, rail)
 
     def _build_status(self):
         sb = self.statusBar()
         self.page_label = QLabel()
         self.zoom_label = QLabel()
-        self.bridge_label = QLabel()
-        for w in (self.page_label, self.zoom_label, self.bridge_label):
-            w.setStyleSheet("padding: 0 8px;")
+        self.review_label = QLabel()
+        for w in (self.review_label, self.page_label, self.zoom_label):
+            w.setObjectName("statusChip")
             sb.addPermanentWidget(w)
 
     # ================================================================== état
@@ -261,8 +341,19 @@ class MainWindow(QMainWindow):
                   self.a_move_down, self.a_split, self.a_flatten, self.a_clear_page, self.a_zoom_in,
                   self.a_zoom_out, self.a_fit_w, self.a_fit_p, self.a_100):
             a.setEnabled(has)
+        self.a_export_img.setEnabled(has)
         self.a_undo.setEnabled(self.model.can_undo())
         self.a_redo.setEnabled(self.model.can_redo())
+        if (self.stack.currentWidget() is self.view) != has:
+            # écran d'accueil : on masque les panneaux ; ils reviennent à l'ouverture d'un document
+            self.pages_dock.setVisible(has)
+            self.review_dock.setVisible(has)
+        self.stack.setCurrentWidget(self.view if has else self.welcome)
+        if not has:
+            self.welcome.set_recent(self.settings.get("recent", []))
+        n_open = len(core.review_marks(self.model.doc, None, "open")) if has else 0
+        self.review_label.setText(f"{n_open} correction(s) à faire" if n_open else "")
+        self.review_label.setVisible(bool(n_open))
         self._on_page_changed(self.view.current_page())
         self._on_zoom_changed(self.view.zoom)
 
@@ -431,6 +522,36 @@ class MainWindow(QMainWindow):
         if res:
             QMessageBox.information(self, APP_NAME, f"{len(res['files'])} fichier(s) créé(s) dans :\n{d}")
 
+    def export_image(self):
+        if not self.model.is_open:
+            return
+        pages = self.selected_or_current()
+        dpi, ok = QInputDialog.getItem(self, "Exporter en image", "Résolution :",
+                                       ["150 ppp (écran, léger)", "300 ppp (impression)", "72 ppp (aperçu)"], 0,
+                                       False)
+        if not ok:
+            return
+        dpi_v = int(dpi.split()[0])
+        base = Path(self.model.path) if self.model.path else Path(self.settings.get("last_dir", "")) / "page.pdf"
+        suggestion = base.with_name(f"{base.stem}_page{pages[0] + 1}.png")
+        out, _ = QFileDialog.getSaveFileName(self, "Exporter en image", str(suggestion),
+                                             "Image PNG (*.png);;Image JPEG (*.jpg)")
+        if not out:
+            return
+        if Path(out).suffix.lower() not in (".png", ".jpg", ".jpeg"):
+            out += ".png"
+        res = self._op("export_page_image", output=out, pages=[p + 1 for p in pages], dpi=dpi_v)
+        if res:
+            self.statusBar().showMessage(f"{len(res['files'])} image(s) enregistrée(s) : {res['files'][0]}", 8000)
+
+    def _goto_mark(self, page: int, xref: int):
+        self.view.ensure_page_visible(page)
+        self.set_tool("select")
+        self.view.select_annotation(page, xref)
+
+    def changeEvent(self, e):  # noqa: N802
+        super().changeEvent(e)
+
     # ================================================================== glisser-déposer
     def dragEnterEvent(self, e):  # noqa: N802
         if e.mimeData().hasUrls():
@@ -493,7 +614,7 @@ class MainWindow(QMainWindow):
         if not self.model.is_open:
             return
         m = QMenu(self)
-        m.addActions([self.a_delete_pages, self.a_extract_sel, self.a_duplicate])
+        m.addActions([self.a_delete_pages, self.a_extract_sel, self.a_export_img, self.a_duplicate])
         m.addSeparator()
         m.addActions([self.a_rot_l, self.a_rot_r, self.a_move_up, self.a_move_down])
         m.addSeparator()
@@ -608,7 +729,9 @@ class MainWindow(QMainWindow):
         return {"running": True, "version": __version__, "path": self.model.path,
                 "title": self.model.title if self.model.is_open else None,
                 "page_count": self.model.page_count, "current_page": self.view.current_page() + 1,
-                "modified": self.model.modified, "can_undo": self.model.can_undo()}
+                "modified": self.model.modified, "can_undo": self.model.can_undo(),
+                "revision": self.model.revision,
+                "review_open": len(core.review_marks(self.model.doc, None, "open")) if self.model.is_open else 0}
 
     def _raise(self):
         if self.isMinimized():
@@ -625,6 +748,11 @@ class MainWindow(QMainWindow):
         if method == "show":
             self._raise()
             return self._status()
+        if method == "changes":
+            since = int(p.get("since", 0))
+            return {"revision": self.model.revision, "changes": self.model.changes_since(since),
+                    "review_open": len(core.review_marks(self.model.doc, None, "open")) if self.model.is_open else 0,
+                    "current_page": self.view.current_page() + 1, "path": self.model.path}
         if method == "screenshot":
             from PySide6.QtCore import QBuffer, QIODevice
             self.view.render_visible()
@@ -641,7 +769,11 @@ class MainWindow(QMainWindow):
             if self.model.modified and not p.get("discard"):
                 raise core.PdfError("Le document ouvert a des modifications non enregistrées : appelle app_save "
                                     "d'abord, ou app_open avec discard_changes=true.")
-            self.model.open(p["path"])
+            self.model.source = "claude"
+            try:
+                self.model.open(p["path"])
+            finally:
+                self.model.source = "user"
             if self.model.path:
                 self.settings.add_recent(self.model.path)
             self._initial_zoom()
@@ -653,7 +785,11 @@ class MainWindow(QMainWindow):
             return {"saved_to": self.model.save(p.get("path"))}
         if method == "op":
             params = p.get("params") or {}
-            res = self.model.op(p["name"], **params)
+            self.model.source = "claude"
+            try:
+                res = self.model.op(p["name"], **params)
+            finally:
+                self.model.source = "user"
             page = (res or {}).get("page") if isinstance(res, dict) else None
             if page is None and isinstance(params.get("page"), int):
                 page = params["page"]
@@ -668,12 +804,14 @@ class MainWindow(QMainWindow):
             idx = core.parse_pages(p.get("page", 1), self.model.page_count)[0]
             self.view.goto(idx)
             return self._status()
-        if method == "undo":
+        if method in ("undo", "redo"):
             self.view.clear_selection()
-            return {"undone": self.model.undo(int(p.get("steps", 1)))}
-        if method == "redo":
-            self.view.clear_selection()
-            return {"redone": self.model.redo(int(p.get("steps", 1)))}
+            self.model.source = "claude"
+            try:
+                fn = self.model.undo if method == "undo" else self.model.redo
+                return {"undone" if method == "undo" else "redone": fn(int(p.get("steps", 1)))}
+            finally:
+                self.model.source = "user"
         raise core.PdfError(f"Méthode inconnue : {method}")
 
     # ================================================================== mises à jour

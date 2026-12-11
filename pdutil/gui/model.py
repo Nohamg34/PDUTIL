@@ -1,6 +1,7 @@
 """Modèle du document ouvert : document PyMuPDF + annuler/rétablir + notifications."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pymupdf as fitz
@@ -14,6 +15,20 @@ STRUCTURAL = {"delete_pages", "reorder_pages", "move_page", "duplicate_page", "i
 GLOBAL = {"flatten_annotations", "clear_annotations", "set_metadata"}
 MAX_UNDO_BYTES = 600 * 1024 * 1024
 
+DESCR = {
+    "delete_pages": "pages supprimées", "reorder_pages": "pages réorganisées", "move_page": "page déplacée",
+    "duplicate_page": "page dupliquée", "insert_pdf": "PDF inséré", "insert_blank_page": "page blanche insérée",
+    "insert_image_page": "image ajoutée comme page", "rotate_pages": "pages pivotées",
+    "insert_image": "image posée", "add_text": "texte ajouté", "add_arrow": "flèche ajoutée",
+    "add_line": "trait ajouté", "add_rectangle": "rectangle ajouté", "add_ellipse": "ellipse ajoutée",
+    "add_freehand": "dessin ajouté", "add_highlight": "surlignage ajouté", "add_note": "note ajoutée",
+    "add_permanent_text": "texte écrit dans la page", "delete_annotation": "annotation supprimée",
+    "move_annotation": "annotation déplacée", "set_annotation_text": "texte d'annotation modifié",
+    "clear_annotations": "annotations effacées", "flatten_annotations": "annotations aplaties",
+    "set_metadata": "métadonnées modifiées", "add_review": "correction ajoutée",
+    "set_review_status": "statut de correction modifié", "apply_review": "corrections appliquées",
+}
+
 
 class DocModel(QObject):
     changed = Signal(object)  # None = structure modifiée (tout recharger), sinon liste d'index de pages
@@ -26,6 +41,19 @@ class DocModel(QObject):
         self.modified = False
         self._undo: list[bytes] = []
         self._redo: list[bytes] = []
+        self.revision = 0
+        self.history: list[dict] = []
+        self.source = "user"  # "claude" pendant une action reçue par le pont MCP
+
+    def _log(self, change: str, pages: list[int] | None = None) -> None:
+        self.revision += 1
+        self.history.append({"revision": self.revision, "source": self.source, "change": change,
+                             "pages": [p + 1 for p in pages] if pages else None,
+                             "time": time.strftime("%H:%M:%S")})
+        del self.history[:-300]
+
+    def changes_since(self, rev: int) -> list[dict]:
+        return [h for h in self.history if h["revision"] > rev]
 
     # ------------------------------------------------------------------ état
     @property
@@ -58,6 +86,7 @@ class DocModel(QObject):
         self.doc, self.path, self.modified = doc, path, modified
         self._undo.clear()
         self._redo.clear()
+        self._log(f"document ouvert : {self.title}")
         self.changed.emit(None)
         self.stateChanged.emit()
 
@@ -95,7 +124,7 @@ class DocModel(QObject):
         self.doc.close()
         self.doc = fitz.open(stream=data, filetype="pdf")
 
-    def apply(self, fn, pages: list[int] | None = None):
+    def apply(self, fn, pages: list[int] | None = None, desc: str = "modification"):
         """Exécute fn(doc) avec possibilité d'annuler. pages=None -> structure modifiée."""
         if not self.doc:
             raise core.PdfError("Aucun document ouvert.")
@@ -107,6 +136,7 @@ class DocModel(QObject):
             self.changed.emit(None)
             raise
         self.modified = True
+        self._log(desc, pages)
         self.changed.emit(pages)
         self.stateChanged.emit()
         return result
@@ -125,7 +155,12 @@ class DocModel(QObject):
                 pages = [core.parse_pages(params["page"], self.doc.page_count)[0]]
             except core.PdfError:
                 pages = None
-        return self.apply(lambda d: run_op(d, name, params), pages)
+        desc = DESCR.get(name, name)
+        if params.get("page") is not None and pages:
+            desc += f" (page {pages[0] + 1})"
+        if name == "add_review" and params.get("kind"):
+            desc = f"correction « {params['kind']} » ajoutée" + (f" (page {pages[0] + 1})" if pages else "")
+        return self.apply(lambda d: run_op(d, name, params), pages, desc)
 
     def undo(self, steps: int = 1) -> int:
         n = 0
@@ -135,6 +170,7 @@ class DocModel(QObject):
             n += 1
         if n:
             self.modified = True
+            self._log(f"annulation ({n})")
             self.changed.emit(None)
             self.stateChanged.emit()
         return n
@@ -147,6 +183,7 @@ class DocModel(QObject):
             n += 1
         if n:
             self.modified = True
+            self._log(f"rétablissement ({n})")
             self.changed.emit(None)
             self.stateChanged.emit()
         return n

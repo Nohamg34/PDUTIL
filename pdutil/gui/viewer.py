@@ -1,12 +1,13 @@
 """Vue principale : pages en défilement continu + outils d'annotation à la souris."""
 from __future__ import annotations
 
+import getpass
 import math
 
 import pymupdf as fitz
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QCursor, QImage, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import (QFileDialog, QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem,
+from PySide6.QtWidgets import (QFileDialog, QGraphicsEllipseItem, QToolTip, QGraphicsItem, QGraphicsLineItem,
                                QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsView,
                                QInputDialog, QMessageBox)
 
@@ -16,7 +17,16 @@ from .widgets import PropsBar
 
 GAP = 18
 DRAW_TOOLS = {"arrow", "line", "rect", "ellipse", "highlight", "image"}
+REVIEW_TOOLS = {"strike": "delete", "replace": "replace", "comment": "comment"}
+REVIEW_COLORS = {"delete": "#ef4444", "replace": "#f59e0b", "comment": "#8b5cf6"}
 IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp)"
+
+
+def _user() -> str:
+    try:
+        return getpass.getuser()
+    except Exception:  # noqa: BLE001
+        return "Utilisateur"
 
 
 class PageItem(QGraphicsItem):
@@ -27,13 +37,14 @@ class PageItem(QGraphicsItem):
         self.pix_zoom: float | None = None
 
     def boundingRect(self):  # noqa: N802
-        return QRectF(-2, -2, self.w + 6, self.h + 6)
+        return QRectF(-5, -5, self.w + 10, self.h + 12)
 
     def page_rect(self) -> QRectF:
         return QRectF(self.pos().x(), self.pos().y(), self.w, self.h)
 
     def paint(self, p: QPainter, opt, widget=None):
-        p.fillRect(QRectF(3, 3, self.w, self.h), QColor(0, 0, 0, 35))
+        for i, a in ((4, 10), (2, 18), (1, 26)):
+            p.fillRect(QRectF(-i + 1, -i + 2, self.w + 2 * i - 2, self.h + 2 * i), QColor(15, 23, 42, a))
         p.fillRect(QRectF(0, 0, self.w, self.h), Qt.white)
         if self.pix:
             p.drawPixmap(QRectF(0, 0, self.w, self.h), self.pix, QRectF(self.pix.rect()))
@@ -57,7 +68,8 @@ class PageView(QGraphicsView):
         self.model = model
         self.props = props
         self.setScene(QGraphicsScene(self))
-        self.setBackgroundBrush(QColor("#dfe3e8"))
+        self.setBackgroundBrush(QColor("#e9ebf1"))
+        self.setFrameShape(QGraphicsView.NoFrame)
         self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         self.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
         self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
@@ -235,7 +247,8 @@ class PageView(QGraphicsView):
         self.props.set_tool(tool)
         self.setDragMode(QGraphicsView.ScrollHandDrag if tool == "hand" else QGraphicsView.NoDrag)
         cursors = {"select": Qt.ArrowCursor, "hand": Qt.OpenHandCursor, "text": Qt.IBeamCursor,
-                   "eraser": Qt.PointingHandCursor}
+                   "eraser": Qt.PointingHandCursor, "strike": Qt.IBeamCursor, "replace": Qt.IBeamCursor,
+                   "comment": Qt.IBeamCursor, "insert": Qt.IBeamCursor}
         self.viewport().setCursor(QCursor(cursors.get(tool, Qt.CrossCursor)))
         if tool != "select":
             self.clear_selection()
@@ -310,6 +323,21 @@ class PageView(QGraphicsView):
             text, ok = QInputDialog.getMultiLineText(self, "Ajouter une note", "Note :")
             if ok and text.strip():
                 self._run("add_note", page=page + 1, x=pt.x(), y=pt.y(), text=text, color=s["color"])
+        elif t in REVIEW_TOOLS:
+            item = QGraphicsPathItem()
+            c = QColor(REVIEW_COLORS[REVIEW_TOOLS[t]])
+            c.setAlpha(70)
+            item.setBrush(c)
+            item.setPen(Qt.NoPen)
+            item.setZValue(5)
+            self.scene().addItem(item)
+            words = self.model.doc[page].get_text("words", sort=True)
+            self._draw = {"page": page, "start": pt, "end": pt, "item": item, "words": words, "sel": []}
+            self._update_text_selection()
+        elif t == "insert":
+            text, ok = QInputDialog.getMultiLineText(self, "Insérer du texte", "Texte à insérer à cet endroit :")
+            if ok and text.strip():
+                self._add_review(page, "insert", point=[pt.x(), pt.y()], replacement=text)
         elif t == "freehand":
             path = QPainterPath(self._to_scene(page, pt))
             item = QGraphicsPathItem(path)
@@ -366,6 +394,10 @@ class PageView(QGraphicsView):
                 return
             pt = hit[1]
             item = self._draw["item"]
+            if self.tool in REVIEW_TOOLS:
+                self._draw["end"] = pt
+                self._update_text_selection()
+                return
             if self.tool == "freehand":
                 self._draw["points"].append(pt)
                 self._draw["path"].lineTo(self._to_scene(self._draw["page"], pt))
@@ -379,6 +411,7 @@ class PageView(QGraphicsView):
                 else:
                     item.setRect(QRectF(a, b).normalized())
             return
+        self._hover_tip(e)
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):  # noqa: N802
@@ -415,10 +448,94 @@ class PageView(QGraphicsView):
                     return
         super().mouseDoubleClickEvent(e)
 
+    def _update_text_selection(self):
+        d = self._draw
+        a, b = d["start"], d["end"]
+        if math.hypot(b.x() - a.x(), b.y() - a.y()) < 3:
+            sel = core.select_words(self.model.doc, d["page"], point=[a.x(), a.y()], words=d["words"])
+        else:
+            sel = core.select_words_flow(self.model.doc, d["page"], [a.x(), a.y()], [b.x(), b.y()], d["words"])
+        d["sel"] = sel
+        path = QPainterPath()
+        pg = self.model.doc[d["page"]]
+        for r in core.line_rects_visible(pg, sel):
+            tl = self._to_scene(d["page"], QPointF(r[0] - 1, r[1] - 1))
+            br = self._to_scene(d["page"], QPointF(r[2] + 1, r[3] + 1))
+            path.addRoundedRect(QRectF(tl, br), 2, 2)
+        d["item"].setPath(path)
+
+    def _add_review(self, page: int, kind: str, **kw):
+        label = core.REVIEW_KINDS[kind][2].lower()
+        try:
+            self.model.apply(lambda doc: core.add_review_mark(doc, page, kind, author=_user(), **kw), [page],
+                             f"correction « {label} » ajoutée (page {page + 1})")
+        except core.PdfError as e:
+            QMessageBox.warning(self, "PDUtil", str(e))
+
+    def _commit_review(self, d: dict):
+        kind = REVIEW_TOOLS[self.tool]
+        words = d["sel"]
+        if not words:
+            self.status.emit("Aucun texte sous la sélection (ce document est peut-être une image scannée).")
+            return
+        selected = core.words_text(words)
+        if kind == "delete":
+            self._add_review(d["page"], kind, words=words)
+        elif kind == "replace":
+            text, ok = QInputDialog.getMultiLineText(self, "Remplacer", f"Remplacer « {selected} » par :", selected)
+            if ok and text != selected:
+                self._add_review(d["page"], kind, words=words, replacement=text)
+        else:
+            text, ok = QInputDialog.getMultiLineText(self, "Commentaire", f"Commentaire sur « {selected} » :")
+            if ok:
+                self._add_review(d["page"], kind, words=words, comment=text)
+
+    def _hover_tip(self, e):
+        if not self.model.doc or self.tool not in ("select", "eraser", "hand"):
+            return
+        hit = self._hit(e.position().toPoint())
+        if not hit:
+            QToolTip.hideText()
+            return
+        page, pt = hit
+        xref = core.annotation_at(self.model.doc, page, pt.x(), pt.y(), tolerance=1)
+        key = (page, xref)
+        if key == getattr(self, "_tip_key", None):
+            return
+        self._tip_key = key
+        if not xref:
+            QToolTip.hideText()
+            return
+        info = None
+        for m in core.review_marks(self.model.doc, [page], "all"):
+            if m["id"] == xref:
+                info = m
+        if info:
+            k = info["kind"]
+            if k == "delete":
+                tip = f"<b>Supprimer</b> : « {info['text']} »"
+            elif k == "replace":
+                tip = f"<b>Remplacer</b> « {info['text']} »<br>par « {info['replacement']} »"
+            elif k == "insert":
+                tip = f"<b>Insérer</b> : « {info['insert_text']} »"
+            else:
+                tip = f"<b>Commentaire</b> sur « {info['text']} »<br>{info['comment']}"
+            tip += f"<br><i>{info['status_fr']} — {info['author']}</i>"
+        else:
+            a = core.annotation_info(self.model.doc, page, xref)
+            if not a or not a.get("content"):
+                QToolTip.hideText()
+                return
+            tip = a["content"]
+        QToolTip.showText(e.globalPosition().toPoint(), tip.replace("\n", "<br>"), self)
+
     def _commit_draw(self, d: dict):
         t = self.tool
         s = self.props.get()
         page = d["page"]
+        if t in REVIEW_TOOLS:
+            self._commit_review(d)
+            return
         if t == "freehand":
             pts = [[p.x(), p.y()] for p in d["points"]]
             if len(pts) >= 2:

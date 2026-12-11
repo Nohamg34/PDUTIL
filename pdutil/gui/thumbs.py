@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QAbstractItemView, QListView, QListWidget, QListWi
 from .model import DocModel
 from .viewer import fitz_to_qpixmap
 
-THUMB_W = 130
+THUMB_W = 116
 
 
 class ThumbList(QListWidget):
@@ -33,9 +33,10 @@ class ThumbList(QListWidget):
         self.setMinimumWidth(THUMB_W + 40)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(lambda p: self.contextRequested.emit(self.mapToGlobal(p)))
-        self.setStyleSheet("QListWidget{background:#f4f6f8;border:none;}"
-                           "QListWidget::item{padding:4px;border-radius:4px;}"
-                           "QListWidget::item:selected{background:#bbdefb;}")
+        self.setStyleSheet("QListWidget{background:#f8f9fb;border:none;padding:6px;}"
+                           "QListWidget::item{padding:6px;border-radius:10px;border:2px solid transparent;}"
+                           "QListWidget::item:hover{background:#eef0f5;}"
+                           "QListWidget::item:selected{background:#eef2ff;border:2px solid #818cf8;}")
         self.itemClicked.connect(lambda it: self.pageActivated.emit(self.row(it)))
         self.model().rowsMoved.connect(self._on_rows_moved)
         self._pending: list[int] = []
@@ -92,12 +93,16 @@ class ThumbList(QListWidget):
             dpr = self.devicePixelRatioF()
             pix = page.get_pixmap(matrix=fitz.Matrix(z * dpr, z * dpr), alpha=False, annots=True)
             qp = fitz_to_qpixmap(pix, 1.0)
-            self.item(i).setIcon(QIcon(self._decorate(qp, i + 1, dpr)))
+            pm = self._decorate(qp, i + 1, dpr)
+            ic = QIcon()
+            ic.addPixmap(pm, QIcon.Normal)
+            ic.addPixmap(pm, QIcon.Selected)
+            self.item(i).setIcon(ic)
 
     def _decorate(self, pm: QPixmap, num: int, dpr: float) -> QPixmap:
         p = QPainter(pm)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QColor("#90a4ae"))
+        p.setPen(QColor("#d1d5db"))
         p.drawRect(0, 0, pm.width() - 1, pm.height() - 1)
         f = QFont()
         f.setPixelSize(int(13 * dpr))
@@ -108,7 +113,7 @@ class ThumbList(QListWidget):
         h = int(18 * dpr)
         x, y = pm.width() - w - int(4 * dpr), pm.height() - h - int(4 * dpr)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(55, 71, 79, 210))
+        p.setBrush(QColor(79, 70, 229, 225))
         p.drawRoundedRect(x, y, w, h, 4 * dpr, 4 * dpr)
         p.setPen(QColor("white"))
         p.drawText(x, y, w, h, Qt.AlignCenter, label)

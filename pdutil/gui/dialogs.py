@@ -124,31 +124,100 @@ class MergeDialog(QDialog):
 
 
 # =========================================================================== MCP
-def claude_desktop_configs() -> list[Path]:
-    cands = [Path(os.environ.get("APPDATA", "")) / "Claude" / "claude_desktop_config.json"]
-    local = os.environ.get("LOCALAPPDATA", "")
-    for d in glob.glob(os.path.join(local, "Packages", "Claude_*", "LocalCache", "Roaming", "Claude")):
-        cands.append(Path(d) / "claude_desktop_config.json")
-    found = [c for c in cands if c.parent.exists()]
-    return found or [cands[0]]
+def claude_desktop_configs(extra: str | None = None) -> list[Path]:
+    """Tous les fichiers de config Claude Desktop connus (installations standard, Store et « Claude-Data »)."""
+    appdata, local = os.environ.get("APPDATA", ""), os.environ.get("LOCALAPPDATA", "")
+    pats = [
+        os.path.join(appdata, "Claude", "claude_desktop_config.json"),
+        os.path.join(local, "Claude-Data", "*", "claude_desktop_config.json"),
+        os.path.join(local, "Claude-Data", "claude_desktop_config.json"),
+        os.path.join(local, "Packages", "Claude_*", "LocalCache", "Roaming", "Claude", "claude_desktop_config.json"),
+        os.path.join(local, "AnthropicClaude", "claude_desktop_config.json"),
+    ]
+    found: list[Path] = []
+    if extra and os.path.exists(extra):
+        found.append(Path(extra))
+    for pat in pats:
+        for f in glob.glob(pat):
+            pth = Path(f)
+            if pth not in found:
+                found.append(pth)
+    if not found:
+        found.append(Path(pats[0]))
+    return found
 
 
-def configure_claude_desktop() -> list[str]:
+def claude_desktop_running() -> bool:
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq claude.exe", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return "claude.exe" in out.stdout.lower()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _read_json(path: Path) -> dict:
+    raw = path.read_text(encoding="utf-8-sig").strip()
+    return json.loads(raw) if raw else {}
+
+
+def configure_claude_desktop(extra: str | None = None) -> list[str]:
+    """Ajoute/actualise l'entrée « pdutil » dans chaque config trouvée.
+
+    Écriture atomique, relecture et vérification ; en cas de problème la sauvegarde est restaurée.
+    Renvoie un compte rendu par fichier.
+    """
     cmd = paths.mcp_command()
-    done = []
-    for cfg in claude_desktop_configs():
-        cfg.parent.mkdir(parents=True, exist_ok=True)
-        data = {}
-        if cfg.exists():
-            try:
-                data = json.loads(cfg.read_text(encoding="utf-8") or "{}")
-            except json.JSONDecodeError as e:
-                raise core.PdfError(f"{cfg} n'est pas un JSON valide : {e}") from e
-            shutil.copy2(cfg, cfg.with_suffix(".json.bak"))
-        data.setdefault("mcpServers", {})["pdutil"] = {"command": cmd[0], "args": cmd[1:]}
-        cfg.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        done.append(str(cfg))
-    return done
+    report = []
+    for cfg in claude_desktop_configs(extra):
+        try:
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            data = {}
+            backup = None
+            if cfg.exists():
+                try:
+                    data = _read_json(cfg)
+                except json.JSONDecodeError as e:
+                    report.append(f"✗ {cfg}\n   JSON invalide ({e}) : fichier laissé tel quel, corrige-le "
+                                  f"(ou supprime-le) puis recommence.")
+                    continue
+                if not isinstance(data, dict):
+                    report.append(f"✗ {cfg}\n   contenu inattendu, fichier laissé tel quel.")
+                    continue
+                backup = cfg.with_name(cfg.name + ".pdutil.bak")
+                shutil.copy2(cfg, backup)
+            servers = data.get("mcpServers")
+            if not isinstance(servers, dict):
+                servers = {}
+                data["mcpServers"] = servers
+            servers["pdutil"] = {"command": cmd[0], "args": cmd[1:]}
+            tmp = cfg.with_name(cfg.name + ".pdutil.tmp")
+            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            json.loads(tmp.read_text(encoding="utf-8"))  # contrôle avant remplacement
+            os.replace(tmp, cfg)
+            check = _read_json(cfg)
+            if check.get("mcpServers", {}).get("pdutil", {}).get("command") != cmd[0]:
+                if backup:
+                    shutil.copy2(backup, cfg)
+                raise core.PdfError("la relecture n'a pas retrouvé l'entrée (sauvegarde restaurée)")
+            report.append(f"✓ {cfg}")
+        except Exception as e:  # noqa: BLE001
+            report.append(f"✗ {cfg}\n   {e}")
+    return report
+
+
+def check_claude_desktop(extra: str | None = None) -> list[str]:
+    out = []
+    for cfg in claude_desktop_configs(extra):
+        if not cfg.exists():
+            out.append(f"– {cfg} (absent)")
+            continue
+        try:
+            entry = _read_json(cfg).get("mcpServers", {}).get("pdutil")
+            out.append(f"{'✓' if entry else '✗'} {cfg}" + ("" if entry else "  (pas d'entrée pdutil)"))
+        except Exception as e:  # noqa: BLE001
+            out.append(f"✗ {cfg}  (JSON invalide : {e})")
+    return out
 
 
 def configure_claude_code() -> str:
@@ -198,19 +267,57 @@ class McpDialog(QDialog):
         for b in (b1, b2, b3):
             row.addWidget(b)
         lay.addLayout(row)
-        lay.addWidget(QLabel("<i>Après configuration, redémarre Claude Desktop pour charger le serveur.</i>"))
+        row2 = QHBoxLayout()
+        b4 = QPushButton("Vérifier la configuration")
+        b4.clicked.connect(self._check)
+        b5 = QPushButton("Choisir le fichier de config…")
+        b5.clicked.connect(self._choose)
+        row2.addWidget(b4)
+        row2.addWidget(b5)
+        row2.addStretch()
+        lay.addLayout(row2)
+        self.files_label = QLabel()
+        self.files_label.setWordWrap(True)
+        self.files_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(self.files_label)
+        lay.addWidget(QLabel("<i>Quitte complètement Claude Desktop (icône de la zone de notification → Quitter) "
+                             "avant de configurer : ouvert, il peut réécrire le fichier et effacer la modification. "
+                             "Relance-le ensuite.</i>"))
+        self._refresh_files()
         bb = QDialogButtonBox(QDialogButtonBox.Close)
         bb.rejected.connect(self.reject)
         bb.button(QDialogButtonBox.Close).setText("Fermer")
         lay.addWidget(bb)
 
+    def _extra(self) -> str | None:
+        return paths.Settings().get("claude_config_path")
+
+    def _refresh_files(self):
+        self.files_label.setText("Fichiers de config détectés :\n" + "\n".join(check_claude_desktop(self._extra())))
+
+    def _choose(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Fichier claude_desktop_config.json", "", "JSON (*.json)")
+        if f:
+            paths.Settings().set("claude_config_path", f)
+            self._refresh_files()
+
+    def _check(self):
+        self._refresh_files()
+        QMessageBox.information(self, "PDUtil", "\n".join(check_claude_desktop(self._extra())))
+
     def _desktop(self):
-        try:
-            files = configure_claude_desktop()
-            QMessageBox.information(self, "PDUtil", "Claude Desktop configuré :\n" + "\n".join(files)
-                                    + "\n\nRedémarre Claude Desktop (quitter depuis la zone de notification).")
-        except Exception as e:  # noqa: BLE001
-            QMessageBox.warning(self, "PDUtil", str(e))
+        if claude_desktop_running():
+            r = QMessageBox.question(
+                self, "PDUtil", "Claude Desktop semble ouvert : il peut réécrire son fichier de configuration et "
+                "effacer la modification.\n\nQuitte-le (zone de notification → Quitter) puis clique sur Oui.\n"
+                "Continuer quand même ?")
+            if r != QMessageBox.Yes:
+                return
+        report = configure_claude_desktop(self._extra())
+        self._refresh_files()
+        ok = all(line.startswith("✓") for line in report)
+        (QMessageBox.information if ok else QMessageBox.warning)(
+            self, "PDUtil", "\n".join(report) + ("\n\nRelance Claude Desktop pour charger PDUtil." if ok else ""))
 
     def _code(self):
         try:
