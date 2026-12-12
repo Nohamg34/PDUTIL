@@ -10,9 +10,6 @@ import json
 import os
 import secrets
 import threading
-import urllib.error
-import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
 from .paths import bridge_file
@@ -27,9 +24,10 @@ class BridgeServer:
     def __init__(self, dispatcher: Callable[[str, dict], Any]):
         self.dispatcher = dispatcher
         self.token = secrets.token_urlsafe(24)
-        self.httpd: ThreadingHTTPServer | None = None
+        self.httpd = None
 
     def start(self) -> int:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # côté appli seulement
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -87,16 +85,18 @@ def call(method: str, params: dict | None = None, timeout: float = 120) -> Any:
     info = _conn_info()
     if not info:
         raise BridgeError("L'application PDUtil n'est pas ouverte.")
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{info['port']}/rpc",
-        data=json.dumps({"method": method, "params": params or {}}).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {info['token']}"},
-        method="POST",
-    )
+    import http.client  # léger : PDUtil.exe le charge avant Qt pour confier un fichier à l'appli déjà ouverte
+    body = json.dumps({"method": method, "params": params or {}}).encode("utf-8")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        conn = http.client.HTTPConnection("127.0.0.1", int(info["port"]), timeout=timeout)
+        try:
+            conn.request("POST", "/rpc", body, {"Content-Type": "application/json",
+                                                "Authorization": f"Bearer {info['token']}"})
+            r = conn.getresponse()
             resp = json.loads(r.read().decode("utf-8"))
-    except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+        finally:
+            conn.close()
+    except (OSError, http.client.HTTPException, ValueError) as e:
         raise BridgeError(f"L'application PDUtil ne répond pas ({e}).") from e
     if "error" in resp:
         raise BridgeError(resp["error"])

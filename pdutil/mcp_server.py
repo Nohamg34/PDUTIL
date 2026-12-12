@@ -17,6 +17,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__, bridge, core, paths
 from .core import PdfError
+from . import advanced
 from .ops import OPS, run_op
 
 INSTRUCTIONS = """PDUtil : outils PDF (fusion, réorganisation, suppression/extraction de pages, annotations,
@@ -28,13 +29,22 @@ images) qui fonctionnent sur des fichiers OU en direct dans l'application PDUtil
   Utilise pdf_info pour connaître la taille des pages et render_page pour voir le résultat.
 - Sans `path`, l'outil agit sur le document ouvert dans l'appli (l'utilisateur voit les changements ;
   rien n'est écrit sur disque avant app_save). Avec `path`, le fichier est modifié (ou copié vers `output`).
-- Couleurs : "#ff0000", "red"/"rouge", "blue"/"bleu", "yellow"/"jaune", "none" pour transparent.
+- Couleurs : "#ff0000", noms CSS ("red", "lightyellow", "navy"…), "rouge"/"bleu"/"jaune"…, "none" = transparent.
+- Les id d'annotation renvoyés restent valables après enregistrement (fichier ou appli).
 - Après une annotation, vérifie avec render_page ; corrige avec move_annotation / delete_annotation / app_undo.
 - MODE CORRECTION : l'utilisateur marque dans l'appli ce qu'il veut supprimer (barré rouge), remplacer
   (barré orange + nouveau texte), insérer (signe ^ bleu) ou commenter (surlignage violet). Lis ces demandes
   avec get_review (texte visé + remplacement/commentaire), applique-les (apply_review, ou tes propres
   modifications) puis marque-les traitées avec set_review_status. Tu peux aussi proposer tes corrections
   avec add_review. app_wait_for_changes attend que l'utilisateur modifie quelque chose dans l'appli.
+- Aussi : replace_text (rechercher/remplacer), add_page_numbers, add_header_footer, add_watermark,
+  get_form_fields/fill_form, add_signature, redact (caviardage définitif), crop_pages/resize_pages,
+  signets (get/add/delete/set_bookmarks), liens (list/add/delete_link), compare_pdfs, ocr (scans),
+  protect_pdf/unlock_pdf (mot de passe), compress_pdf, assemble_pdf (pages de plusieurs PDF entremêlées,
+  plusieurs images réunies sur une même page).
+- Quand tu modifies ou crées un fichier PDF (avec `path`/`output`), il s'affiche automatiquement chez
+  l'utilisateur dans le lecteur PDUtil (ou se met à jour s'il est déjà ouvert) : inutile d'appeler app_open
+  juste pour le lui montrer.
 """
 
 mcp = MCPServer("pdutil", instructions=INSTRUCTIONS, version=__version__)
@@ -63,18 +73,60 @@ def _exec(name: str, path: str | None = None, output: str | None = None, /, **pa
                     res = run_op(doc, name, params)
                 res = dict(res or {}) if isinstance(res, dict) else {"result": res}
                 res["saved_to"] = output or path
+                page = params.get("page") if isinstance(params.get("page"), int) else None
+                _show(res, output or path, page)
                 return res
             doc = core.open_doc(path)
             try:
-                return run_op(doc, name, params)
+                res = run_op(doc, name, params)
             finally:
                 doc.close()
+            if name in SHOW_OUTPUT_OPS and isinstance(res, dict):
+                _show(res, params.get("output"))
+            return res
         return bridge.call("op", {"name": name, "params": params})
     except (PdfError, bridge.BridgeError) as e:
         msg = str(e)
         if isinstance(e, bridge.BridgeError) and not path:
             msg += " Passe `path` pour travailler sur un fichier, ou ouvre un document avec app_open."
         raise ToolError(msg) from e
+
+
+# opérations « fichier » qui écrivent un nouveau PDF dans `output` (protect : il faudrait le mot de passe)
+SHOW_OUTPUT_OPS = {"extract_pages", "compress"}
+
+
+def _show(res: dict | None, target: str | None, page: int | None = None) -> None:
+    """Montre à l'utilisateur le PDF que l'agent vient d'écrire : le lecteur PDUtil s'ouvre (ou se met
+    à jour s'il l'affiche déjà). Désactivable dans l'appli (Affichage) ou avec PDUTIL_NO_SHOW=1."""
+    if not target or not str(target).lower().endswith(".pdf") or not os.path.isfile(target):
+        return
+    if os.environ.get("PDUTIL_NO_SHOW") == "1":
+        return
+    try:
+        if not paths.Settings().get("show_agent_files", True):
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    p0 = max(0, page - 1) if isinstance(page, int) and page > 0 else None
+    shown = None
+    try:
+        if bridge.is_running():
+            shown = (bridge.call("view", {"path": target, "page": p0, "source": "agent"}, timeout=30) or {}).get("shown")
+        else:
+            args = ["--view", target] + ([f"--page={p0 + 1}"] if p0 is not None else [])
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess.Popen(paths.gui_command(*args), close_fds=True, creationflags=flags,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # on attend le pont pour que l'appel suivant réutilise cette fenêtre au lieu d'en relancer une
+            deadline = time.time() + 12
+            while time.time() < deadline and not bridge.is_running():
+                time.sleep(0.25)
+            shown = "reader"
+    except Exception:  # noqa: BLE001  (l'affichage ne doit jamais faire échouer l'outil)
+        shown = None
+    if res is not None and shown:
+        res["shown_to_user"] = shown
 
 
 def _launch_app(path: str | None = None, wait: float = 25) -> None:
@@ -102,15 +154,27 @@ def app_status() -> dict:
 
 
 @mcp.tool()
-def app_open(path: str | None = None, discard_changes: bool = False) -> dict:
+def app_open(path: str | None = None, discard_changes: bool = False, password: str | None = None) -> dict:
     """Ouvre un PDF (ou une image) dans l'application PDUtil, en la lançant si besoin.
-    Sans path, lance simplement l'application. Si le document affiché a des modifications non
+    Sans path, lance simplement l'application. password : pour un PDF protégé. Si le document affiché a des modifications non
     enregistrées, l'ouverture est refusée sauf discard_changes=true (ou appelle app_save avant)."""
     path = _norm(path)
     if path and not os.path.exists(path):
         raise ToolError(f"Fichier introuvable : {path}")
     if not bridge.is_running():
-        _launch_app(path)
+        _launch_app(None if password else path)
+        if path and password:
+            # fichier protégé : on attend que l'appli réponde puis on l'ouvre avec le mot de passe
+            for _ in range(30):
+                try:
+                    bridge.call("status", timeout=5)
+                    break
+                except bridge.BridgeError:
+                    time.sleep(0.3)
+            try:
+                return bridge.call("open", {"path": path, "discard": True, "password": password})
+            except bridge.BridgeError as e:
+                raise ToolError(str(e)) from e
         if path:
             # l'appli ouvre le fichier passé en argument au démarrage
             for _ in range(30):
@@ -121,7 +185,7 @@ def app_open(path: str | None = None, discard_changes: bool = False) -> dict:
         return bridge.call("status", timeout=5)
     try:
         if path:
-            return bridge.call("open", {"path": path, "discard": discard_changes})
+            return bridge.call("open", {"path": path, "discard": discard_changes, "password": password})
         return bridge.call("show")
     except bridge.BridgeError as e:
         raise ToolError(str(e)) from e
@@ -187,8 +251,9 @@ def read_text(pages: Pages = None, path: str | None = None) -> list:
 
 @mcp.tool()
 def search_text(query: str, pages: Pages = None, path: str | None = None) -> list:
-    """Cherche un texte ; renvoie la page et le rectangle [x0,y0,x1,y1] de chaque occurrence
-    (pratique pour placer une flèche ou un encadré à côté)."""
+    """Cherche un texte (casse, accents et retours à la ligne ignorés : « reparer » trouve « réparer »).
+    Renvoie la page, le rectangle [x0,y0,x1,y1] de chaque occurrence, le texte trouvé et, si
+    l'occurrence est sur plusieurs lignes, `rects` (un rectangle par ligne)."""
     return _exec("search_text", path, query=query, pages=pages)
 
 
@@ -250,12 +315,34 @@ def set_review_status(page: int, id: int, status: str = "done", path: str | None
 
 @mcp.tool()
 def apply_review(page: int | None = None, id: int | None = None, pages: Pages = None,  # noqa: A002
-                 path: str | None = None, output: str | None = None) -> dict:
-    """Applique réellement les corrections : le texte barré est supprimé du PDF et, pour un
-    remplacement, le nouveau texte est écrit à sa place (même taille et couleur, police Helvetica).
-    Une marque précise (page + id) ou toutes les suppressions/remplacements ouverts des pages.
-    Le texte autour n'est pas décalé (limite du PDF) : vérifie avec render_page."""
-    return _exec("apply_review", path, output, page=page, id=id, pages=pages)
+                 reflow: str = "auto", path: str | None = None, output: str | None = None) -> dict:
+    """Applique réellement les corrections dans le texte du PDF : suppressions, remplacements ET
+    insertions. Le nouveau texte reprend le style d'origine (taille, couleur, gras, italique, famille).
+    Une marque précise (page + id) ou toutes les marques ouvertes des pages indiquées.
+    reflow : auto (si le texte ne tient pas, ou s'il resterait un grand blanc, la fin du paragraphe est
+    recomposée et les lignes remontent/descendent), always, never (sur place uniquement).
+    Le résultat donne la méthode, le style, et des `warnings` (débordement sur le contenu en dessous,
+    blanc laissé en fin de paragraphe). Vérifie avec render_page."""
+    return _exec("apply_review", path, output, page=page, id=id, pages=pages, reflow=reflow)
+
+
+@mcp.tool()
+def replace_text(find: str, replace: str, pages: Pages = None, occurrence: int | None = None,
+                 reflow: str = "auto", path: str | None = None, output: str | None = None) -> dict:
+    """Rechercher / remplacer directement dans le texte du PDF (toutes les occurrences, ou la n-ième).
+    Recherche au caractère près (« R34 » ne touche pas « ×2 » qui suit), accents/casse ignorés,
+    peut couvrir plusieurs lignes. Le style d'origine est conservé. replace="" supprime.
+    Même logique de recomposition que apply_review (reflow)."""
+    return _exec("replace_text", path, output, find=find, replace=replace, pages=pages,
+                 occurrence=occurrence, reflow=reflow)
+
+
+@mcp.tool()
+def clear_review(pages: Pages = None, status: str = "done", path: str | None = None,
+                 output: str | None = None) -> dict:
+    """Retire du PDF les marques de correction : status done (traitées, défaut), rejected,
+    closed (traitées + refusées), open ou all."""
+    return _exec("clear_review", path, output, pages=pages, status=status)
 
 
 @mcp.tool()
@@ -298,6 +385,8 @@ def merge_pdfs(inputs: list[str | dict], output: str, open_in_app: bool = False)
     res: dict = {"output": output, "page_count": n}
     if open_in_app:
         res["app"] = app_open(output)
+    else:
+        _show(res, output)
     return res
 
 
@@ -310,7 +399,9 @@ def images_to_pdf(images: list[str], output: str, page_size: str = "a4", margin:
         doc.close()
     except PdfError as e:
         raise ToolError(str(e)) from e
-    return {"output": _norm(output), "page_count": n}
+    res = {"output": _norm(output), "page_count": n}
+    _show(res, res["output"])
+    return res
 
 
 @mcp.tool()
@@ -383,13 +474,14 @@ def insert_image_page(image: str, at: int | None = None, page_size: str = "a4", 
 
 @mcp.tool()
 def insert_image(page: int, image: str, rect: list[float] | None = None, relative: bool = False,
-                 keep_proportion: bool = True, behind: bool = False, path: str | None = None,
-                 output: str | None = None) -> dict:
+                 keep_proportion: bool = True, behind: bool = False, movable: bool = False,
+                 path: str | None = None, output: str | None = None) -> dict:
     """Pose une image (logo, signature, photo...) SUR une page existante, dans rect=[x0,y0,x1,y1].
-    Sans rect : centrée. behind=true la place derrière le contenu. Attention : l'image fait ensuite
-    partie de la page (ce n'est pas une annotation, app_undo pour l'annuler)."""
+    Sans rect : centrée. behind=true la place derrière le contenu. Par défaut l'image fait partie de la
+    page ; movable=true la pose comme annotation (renvoie un id) que l'on peut ensuite déplacer,
+    redimensionner (resize_annotation) ou supprimer."""
     return _exec("insert_image", path, output, page=page, image=image, rect=rect, relative=relative,
-                 keep_proportion=keep_proportion, behind=behind)
+                 keep_proportion=keep_proportion, behind=behind, movable=movable)
 
 
 @mcp.tool()
@@ -479,12 +571,16 @@ def add_note(page: int, x: float, y: float, text: str, icon: str = "Comment", co
 
 @mcp.tool()
 def add_permanent_text(page: int, x: float, y: float, text: str, fontsize: float = 12,
-                       color: str = "black", font: str = "helv", relative: bool = False,
+                       color: str = "black", font: str = "helv", bold: bool = False, italic: bool = False,
+                       align: str = "left", width: float | None = None, relative: bool = False,
                        path: str | None = None, output: str | None = None) -> dict:
     """Écrit du texte directement dans la page (non modifiable ensuite, contrairement à add_text).
-    (x, y) = coin haut-gauche de la 1re ligne."""
+    (x, y) = coin haut-gauche de la 1re ligne ; \n pour aller à la ligne ; width = largeur max (retour
+    à la ligne automatique) ; align left/center/right. Polices complètes (€, œ, —, ✓…) :
+    font = helv/arial, times, courier, calibri, verdana, georgia, tahoma, segoe ; bold / italic."""
     return _exec("add_permanent_text", path, output, page=page, x=x, y=y, text=text, fontsize=fontsize,
-                 color=color, font=font, relative=relative)
+                 color=color, font=font, bold=bold, italic=italic, align=align, width=width,
+                 relative=relative)
 
 
 @mcp.tool()
@@ -507,6 +603,40 @@ def move_annotation(page: int, id: int, dx: float, dy: float, path: str | None =
 
 
 @mcp.tool()
+def resize_annotation(page: int, id: int, rect: list[float], relative: bool = False,  # noqa: A002
+                      path: str | None = None, output: str | None = None) -> dict:
+    """Redimensionne / repositionne une annotation pour qu'elle occupe rect=[x0,y0,x1,y1] (rectangle,
+    ellipse, zone de texte, image, dessin mis à l'échelle). Renvoie l'id (il peut changer)."""
+    return _exec("resize_annotation", path, output, page=page, id=id, rect=rect, relative=relative)
+
+
+@mcp.tool()
+def set_line_points(page: int, id: int, x1: float, y1: float, x2: float, y2: float,  # noqa: A002
+                    relative: bool = False, path: str | None = None, output: str | None = None) -> dict:
+    """Change les extrémités d'une ligne ou d'une flèche (la pointe reste du côté (x2, y2) si elle y était)."""
+    return _exec("set_line_points", path, output, page=page, id=id, x1=x1, y1=y1, x2=x2, y2=y2,
+                 relative=relative)
+
+
+@mcp.tool()
+def set_annotation_style(page: int, id: int, color: str | None = None, fill: str | None = None,  # noqa: A002
+                         width: float | None = None, opacity: float | None = None, path: str | None = None,
+                         output: str | None = None) -> dict:
+    """Change l'apparence d'une annotation : color (trait, ou texte pour une zone de texte), fill (fond ;
+    "none" = transparent), width (épaisseur du trait), opacity (0..1)."""
+    return _exec("set_annotation_style", path, output, page=page, id=id, color=color, fill=fill, width=width,
+                 opacity=opacity)
+
+
+@mcp.tool()
+def duplicate_annotation(page: int, id: int, to_page: int | None = None, dx: float | None = None,  # noqa: A002
+                         dy: float | None = None, path: str | None = None, output: str | None = None) -> dict:
+    """Copie une annotation : sur la même page (décalée de 14 pt par défaut) ou sur to_page (même endroit
+    par défaut), puis décalée de (dx, dy)."""
+    return _exec("duplicate_annotation", path, output, page=page, id=id, to_page=to_page, dx=dx, dy=dy)
+
+
+@mcp.tool()
 def set_annotation_text(page: int, id: int, text: str, path: str | None = None,  # noqa: A002
                         output: str | None = None) -> dict:
     """Remplace le texte d'une zone de texte (add_text) ou d'une note (add_note)."""
@@ -523,6 +653,238 @@ def clear_annotations(pages: Pages = None, path: str | None = None, output: str 
 def flatten_annotations(path: str | None = None, output: str | None = None) -> dict:
     """Intègre définitivement les annotations dans les pages (elles ne sont plus modifiables)."""
     return _exec("flatten_annotations", path, output)
+
+
+# =========================================================================== 2.0
+@mcp.tool()
+def protect_pdf(output: str, password: str, owner_password: str | None = None, allow_print: bool = True,
+                allow_copy: bool = True, allow_edit: bool = False, path: str | None = None) -> dict:
+    """Enregistre une copie chiffrée (AES-256) protégée par mot de passe dans `output`.
+    owner_password : mot de passe « propriétaire » (droits), sinon dérivé du mot de passe.
+    Sans path : le document ouvert dans l'appli."""
+    return _exec("protect", path, None, output=output, password=password, owner_password=owner_password,
+                 allow_print=allow_print, allow_copy=allow_copy, allow_edit=allow_edit)
+
+
+@mcp.tool()
+def unlock_pdf(path: str, password: str, output: str) -> dict:
+    """Retire le mot de passe d'un PDF (il faut le connaître) et enregistre la copie dans `output`."""
+    try:
+        res = advanced.unlock(_norm(path), password, _norm(output))
+    except PdfError as e:
+        raise ToolError(str(e)) from e
+    _show(res if isinstance(res, dict) else None, _norm(output))
+    return res
+
+
+@mcp.tool()
+def compress_pdf(output: str, image_dpi: int = 150, image_quality: int = 75, grayscale: bool = False,
+                 remove_metadata: bool = False, path: str | None = None) -> dict:
+    """Enregistre une copie allégée dans `output` (images ré-échantillonnées à image_dpi, qualité JPEG
+    image_quality, polices réduites, objets nettoyés). Renvoie les tailles avant/après.
+    Repères : 150 dpi / 75 = écran et e-mail ; 100 dpi / 60 = très léger ; 200 dpi / 85 = impression."""
+    return _exec("compress", path, None, output=output, image_dpi=image_dpi, image_quality=image_quality,
+                 grayscale=grayscale, remove_metadata=remove_metadata)
+
+
+@mcp.tool()
+def add_page_numbers(pages: Pages = None, format: str = "{n} / {total}", position: str = "bottom-center",  # noqa: A002
+                     fontsize: float = 9, color: str = "#444444", margin: float = 24, start_number: int = 1,
+                     skip_first: bool = False, path: str | None = None, output: str | None = None) -> dict:
+    """Numérote les pages (texte intégré à la page). format : « {n} / {total} », « Page {n} »…
+    position : top-left|top-center|top-right|bottom-left|bottom-center|bottom-right.
+    skip_first : pas de numéro sur la 1re page (page de garde)."""
+    return _exec("add_page_numbers", path, output, pages=pages, format=format, position=position,
+                 fontsize=fontsize, color=color, margin=margin, start_number=start_number, skip_first=skip_first)
+
+
+@mcp.tool()
+def add_header_footer(text: str, position: str = "top-center", pages: Pages = None, fontsize: float = 9,
+                      color: str = "#444444", margin: float = 24, font: str = "helv", bold: bool = False,
+                      italic: bool = False, skip_first: bool = False, path: str | None = None,
+                      output: str | None = None) -> dict:
+    """En-tête ou pied de page répété sur chaque page. Variables : {n}, {total}, {date}, {title},
+    {author}, {filename}. \n pour plusieurs lignes. Une position par appel (appelle plusieurs fois
+    pour gauche + droite)."""
+    return _exec("add_header_footer", path, output, text=text, position=position, pages=pages, fontsize=fontsize,
+                 color=color, margin=margin, font=font, bold=bold, italic=italic, skip_first=skip_first,
+                 filename=os.path.basename(path) if path else None)
+
+
+@mcp.tool()
+def add_watermark(text: str | None = None, image: str | None = None, pages: Pages = None,
+                  fontsize: float | None = None, color: str = "#9e9e9e", opacity: float = 0.25, angle: float = 45,
+                  behind: bool = False, scale: float = 0.6, path: str | None = None,
+                  output: str | None = None) -> dict:
+    """Filigrane centré sur chaque page : texte en diagonale (« BROUILLON », « DEVIS »… ; taille auto si
+    fontsize absent) ou image (scale = fraction de la largeur). opacity 0..1 ; behind = sous le contenu."""
+    return _exec("add_watermark", path, output, text=text, image=image, pages=pages, fontsize=fontsize,
+                 color=color, opacity=opacity, angle=angle, behind=behind, scale=scale)
+
+
+@mcp.tool()
+def get_form_fields(pages: Pages = None, path: str | None = None) -> list:
+    """Liste les champs de formulaire : nom, type (text, checkbox, radio, combobox, listbox…), valeur,
+    options, rectangle."""
+    return _exec("get_form_fields", path, pages=pages)
+
+
+@mcp.tool()
+def fill_form(values: dict, flatten: bool = False, path: str | None = None, output: str | None = None) -> dict:
+    """Remplit le formulaire : values = {"nom_du_champ": valeur}. Cases à cocher : true/false.
+    Radio : valeur « on » du bouton (voir get_form_fields). flatten=true fige le formulaire."""
+    return _exec("fill_form", path, output, values=values, flatten=flatten)
+
+
+@mcp.tool()
+def add_signature(page: int, x: float | None = None, y: float | None = None, width: float = 180,
+                  height: float = 70, image: str | None = None, name: str | None = None, date: bool = True,
+                  date_text: str | None = None, label: str | None = None, color: str = "#1a237e",
+                  relative: bool = False, path: str | None = None, output: str | None = None) -> dict:
+    """Signature visible dans la zone (x, y, width, height) : image (fond blanc rendu transparent) ou
+    `name` écrit en écriture manuscrite ; date « Signé le JJ/MM/AAAA » dessous (date_text pour la
+    personnaliser) et `label` optionnel (« Le client »). Signature visuelle, pas un certificat."""
+    return _exec("add_signature", path, output, page=page, x=x, y=y, width=width, height=height, image=image,
+                 name=name, date=date, date_text=date_text, label=label, color=color, relative=relative)
+
+
+@mcp.tool()
+def redact(text: str | None = None, pages: Pages = None, rects: list[dict] | None = None, images: bool = True,
+           scrub_metadata: bool = False, path: str | None = None, output: str | None = None) -> dict:
+    """VRAI caviardage, définitif : efface le texte (toutes les occurrences de `text`, accents/casse
+    ignorés) et/ou les zones rects=[{"page":1,"rect":[x0,y0,x1,y1]}], images et dessins compris, et met
+    un bloc noir. scrub_metadata efface aussi titre/auteur. Irréversible une fois enregistré."""
+    return _exec("redact", path, output, text=text, pages=pages, rects=rects, images=images,
+                 scrub_metadata=scrub_metadata)
+
+
+@mcp.tool()
+def mark_redaction(page: int, rect: list[float] | None = None, text: str | None = None, relative: bool = False,
+                   path: str | None = None, output: str | None = None) -> dict:
+    """Marque une zone ou un texte à caviarder SANS l'effacer encore (cadre rouge visible par
+    l'utilisateur). apply_redactions efface ensuite pour de bon."""
+    return _exec("mark_redaction", path, output, page=page, rect=rect, text=text, relative=relative)
+
+
+@mcp.tool()
+def apply_redactions(pages: Pages = None, images: bool = True, scrub_metadata: bool = False,
+                     path: str | None = None, output: str | None = None) -> dict:
+    """Applique les caviardages marqués : le contenu dessous est effacé définitivement."""
+    return _exec("apply_redactions", path, output, pages=pages, images=images, scrub_metadata=scrub_metadata)
+
+
+@mcp.tool()
+def crop_pages(pages: Pages = None, margins: list[float] | None = None, rect: list[float] | None = None,
+               relative: bool = False, path: str | None = None, output: str | None = None) -> dict:
+    """Recadre les pages : margins = [gauche, haut, droite, bas] à retirer (points), ou rect = zone à
+    garder [x0,y0,x1,y1]. Réversible tant que le contenu n'est pas modifié (rien n'est effacé)."""
+    return _exec("crop_pages", path, output, pages=pages, margins=margins, rect=rect, relative=relative)
+
+
+@mcp.tool()
+def resize_pages(pages: Pages = None, size: str | list[float] = "a4", orientation: str = "auto",
+                 path: str | None = None, output: str | None = None) -> dict:
+    """Change le format des pages (a4, a3, a5, letter, legal ou [largeur, hauteur] en points) : le contenu
+    est mis à l'échelle et centré. orientation : auto, portrait, landscape. Les annotations sont figées."""
+    return _exec("resize_pages", path, output, pages=pages, size=size, orientation=orientation)
+
+
+@mcp.tool()
+def get_bookmarks(path: str | None = None) -> list:
+    """Signets (table des matières) : index, niveau, titre, page."""
+    return _exec("get_bookmarks", path)
+
+
+@mcp.tool()
+def set_bookmarks(entries: list, path: str | None = None, output: str | None = None) -> dict:
+    """Remplace tous les signets : entries = [{"level":1,"title":"Intro","page":1}, …]."""
+    return _exec("set_bookmarks", path, output, entries=entries)
+
+
+@mcp.tool()
+def add_bookmark(title: str, page: int, level: int = 1, path: str | None = None,
+                 output: str | None = None) -> dict:
+    """Ajoute un signet vers une page (rangé dans l'ordre des pages). level 2 = sous-signet."""
+    return _exec("add_bookmark", path, output, title=title, page=page, level=level)
+
+
+@mcp.tool()
+def delete_bookmark(index: int, path: str | None = None, output: str | None = None) -> dict:
+    """Supprime un signet (index donné par get_bookmarks)."""
+    return _exec("delete_bookmark", path, output, index=index)
+
+
+@mcp.tool()
+def list_links(pages: Pages = None, path: str | None = None) -> list:
+    """Liens des pages : rectangle, url ou page de destination."""
+    return _exec("list_links", path, pages=pages)
+
+
+@mcp.tool()
+def add_link(page: int, rect: list[float], url: str | None = None, to_page: int | None = None,
+             border: bool = False, relative: bool = False, path: str | None = None,
+             output: str | None = None) -> dict:
+    """Rend une zone cliquable : vers une adresse web / e-mail (url) ou une page du document (to_page).
+    Astuce : search_text donne le rectangle d'un texte à transformer en lien."""
+    return _exec("add_link", path, output, page=page, rect=rect, url=url, to_page=to_page, border=border,
+                 relative=relative)
+
+
+@mcp.tool()
+def delete_link(page: int, index: int, path: str | None = None, output: str | None = None) -> dict:
+    """Supprime un lien (index donné par list_links)."""
+    return _exec("delete_link", path, output, page=page, index=index)
+
+
+@mcp.tool()
+def assemble_pdf(items: list[dict], output: str, page_size: str = "a4") -> dict:
+    """Construit un PDF page par page à partir de plusieurs PDF et images, dans l'ordre donné (pour
+    entremêler des pages de différents fichiers). items :
+    {"path": "a.pdf", "page": 2} une page d'un PDF · {"path": "photo.jpg"} une image sur sa propre page ·
+    {"images": ["a.jpg", "b.png", "c.jpg"]} plusieurs images sur UNE page, disposées et redimensionnées
+    automatiquement selon leurs proportions (déplaçables ensuite) · "rotate": 90/180/270 en option.
+    page_size : a4 (orientation choisie automatiquement), letter, a3, a5, image."""
+    norm = []
+    for it in items:
+        d = dict(it)
+        if d.get("path"):
+            d["path"] = _norm(d["path"])
+        if d.get("images"):
+            d["images"] = [_norm(x) for x in d["images"]]
+        norm.append(d)
+    try:
+        out = _norm(output)
+        doc = core.assemble(norm, out, page_size=page_size)
+        n = doc.page_count
+        doc.close()
+    except PdfError as e:
+        raise ToolError(str(e)) from e
+    res = {"output": out, "page_count": n}
+    _show(res, out)
+    return res
+
+
+@mcp.tool()
+def compare_pdfs(path_a: str, path_b: str, output: str | None = None) -> dict:
+    """Compare deux versions d'un PDF (A = ancienne, B = nouvelle) : texte mot à mot (ajouté, supprimé,
+    modifié, avec le rectangle dans B) et changements visuels par page. Avec `output`, enregistre une
+    copie de B annotée : ajouts/modifications surlignés en vert, suppressions en notes rouges."""
+    try:
+        res = advanced.compare(_norm(path_a), _norm(path_b), _norm(output) if output else None)
+    except PdfError as e:
+        raise ToolError(str(e)) from e
+    if output:
+        _show(res, _norm(output))
+    return res
+
+
+@mcp.tool()
+def ocr(pages: Pages = None, language: str = "fr-FR", dpi: int = 300, force: bool = False,
+        path: str | None = None, output: str | None = None) -> dict:
+    """Reconnaissance de texte (OCR intégré à Windows) sur les pages scannées : ajoute une couche de texte
+    invisible, sélectionnable et cherchable. Les pages qui ont déjà du texte sont ignorées sauf force.
+    language : fr-FR, en-US… (langues OCR installées dans Windows)."""
+    return _exec("ocr", path, output, pages=pages, language=language, dpi=dpi, force=force)
 
 
 def main() -> None:

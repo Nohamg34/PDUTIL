@@ -17,6 +17,8 @@ from typing import Iterable, Sequence
 
 import pymupdf as fitz
 
+from . import textedit
+
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp", ".pnm", ".jxr"}
 
 PAGE_SIZES = {
@@ -30,6 +32,10 @@ PAGE_SIZES = {
 
 class PdfError(Exception):
     """Erreur lisible par l'utilisateur."""
+
+
+class PasswordRequired(PdfError):
+    """Le PDF est protégé : mot de passe absent ou incorrect."""
 
 
 # --------------------------------------------------------------------------- couleurs
@@ -60,11 +66,15 @@ def color(c) -> tuple[float, float, float] | None:
     s = str(c).strip().lower()
     if s in ("", "none", "transparent", "aucun", "aucune"):
         return None
-    s = NAMED_COLORS.get(s, s).lstrip("#")
+    if s in NAMED_COLORS:
+        s = NAMED_COLORS[s]
+    elif s.replace(" ", "").replace("_", "") in fitz.pdfcolor:
+        return tuple(fitz.pdfcolor[s.replace(" ", "").replace("_", "")])  # type: ignore[return-value]
+    s = s.lstrip("#")
     if len(s) == 3:
         s = "".join(ch * 2 for ch in s)
     if len(s) != 6:
-        raise PdfError(f"Couleur invalide : {c!r}")
+        raise PdfError(f"Couleur invalide : {c!r} (code #rrggbb ou nom CSS : red, lightyellow, navy…)")
     try:
         return tuple(int(s[i:i + 2], 16) / 255 for i in (0, 2, 4))  # type: ignore[return-value]
     except ValueError as e:
@@ -157,18 +167,50 @@ def open_doc(path: str | os.PathLike, password: str | None = None) -> fitz.Docum
         raise PdfError(f"Impossible d'ouvrir {p.name} : {e}") from e
     if doc.needs_pass:
         if not password or not doc.authenticate(password):
-            raise PdfError(f"{p.name} est protégé par mot de passe.")
+            raise PasswordRequired(f"{p.name} est protégé par mot de passe"
+                                   + (" (mot de passe incorrect)." if password else "."))
     return doc
 
 
-def save_doc(doc: fitz.Document, path: str | os.PathLike) -> Path:
-    """Enregistre de façon atomique (fichier temporaire puis remplacement)."""
+def _has_big_fonts(doc: fitz.Document, limit: int = 120_000) -> bool:
+    """Vrai si une police intégrée pèse plus de `limit` octets (police complète, non réduite)."""
+    for x in range(1, doc.xref_length()):
+        try:
+            if doc.xref_get_key(x, "Type")[1] != "/FontDescriptor":
+                continue
+            for key in ("FontFile2", "FontFile3", "FontFile"):
+                t, v = doc.xref_get_key(x, key)
+                if t == "xref" and len(doc.xref_stream_raw(int(v.split()[0]))) > limit:
+                    return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+def shrink_fonts(doc: fitz.Document) -> None:
+    """Réduit les polices ajoutées (Arial, Segoe…) aux seuls caractères utilisés : ~500 Ko -> ~20 Ko chacune."""
+    try:
+        if _has_big_fonts(doc):
+            doc.subset_fonts()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def save_doc(doc: fitz.Document, path: str | os.PathLike, password: str | None = None) -> Path:
+    """Enregistre de façon atomique (fichier temporaire puis remplacement).
+    password : chiffre le fichier (AES-256) avec ce mot de passe (document ouvert protégé)."""
+    shrink_fonts(doc)
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(suffix=".pdf", dir=str(p.parent))
     os.close(fd)
     try:
-        doc.save(tmp, garbage=3, deflate=True)
+        # garbage=1 : supprime les objets inutiles SANS renuméroter (les id d'annotation restent valables)
+        enc = {}
+        if password:
+            enc = {"encryption": fitz.PDF_ENCRYPT_AES_256, "user_pw": password, "owner_pw": password,
+                   "permissions": -1}
+        doc.save(tmp, garbage=1, deflate=True, **enc)
         os.replace(tmp, p)
     except Exception:
         if os.path.exists(tmp):
@@ -209,12 +251,21 @@ def get_text(doc: fitz.Document, pages: Iterable[int]) -> list[dict]:
 
 
 def search_text(doc: fitz.Document, query: str, pages: Iterable[int] | None = None) -> list[dict]:
+    """Recherche sans tenir compte de la casse, des accents ni des retours à la ligne."""
     res = []
     for p in pages if pages is not None else range(doc.page_count):
         page = doc[p]
-        for r in page.search_for(query):
-            r = r * page.rotation_matrix
-            res.append({"page": p + 1, "rect": _rect_list(r)})
+        pt = textedit.PageText(page)
+        for m in pt.find(query):
+            rects = [r * page.rotation_matrix for r in pt.line_rects(m)]
+            for r in rects:
+                r.normalize()
+            if not rects:
+                continue
+            item = {"page": p + 1, "rect": _rect_list(rects[0]), "text": pt.text_of(m)}
+            if len(rects) > 1:
+                item["rects"] = [_rect_list(r) for r in rects]
+            res.append(item)
     return res
 
 
@@ -235,32 +286,50 @@ def delete_pages(doc: fitz.Document, pages: Iterable[int]) -> None:
     doc.delete_pages(pages)
 
 
+def _select(doc: fitz.Document, order: list[int]) -> None:
+    """doc.select en conservant les métadonnées (titre, auteur, dates)."""
+    meta = {k: v for k, v in (doc.metadata or {}).items() if k not in ("format", "encryption") and v}
+    doc.select(order)
+    if meta:
+        cur = dict(doc.metadata or {})
+        if any(not cur.get(k) for k in meta):
+            cur.update(meta)
+            cur.pop("format", None)
+            cur.pop("encryption", None)
+            doc.set_metadata(cur)
+
+
 def select_pages(doc: fitz.Document, order: Sequence[int]) -> None:
     """Réorganise / garde uniquement ces pages, dans cet ordre (doublons permis)."""
     if not order:
         raise PdfError("Ordre de pages vide.")
-    doc.select(list(order))
+    _select(doc, list(order))
 
 
 def move_page(doc: fitz.Document, src: int, dst: int) -> None:
     order = list(range(doc.page_count))
     p = order.pop(src)
     order.insert(dst, p)
-    doc.select(order)
+    _select(doc, order)
 
 
 def rotate_pages(doc: fitz.Document, pages: Iterable[int], angle: int) -> None:
     if angle % 90:
         raise PdfError("L'angle doit être un multiple de 90.")
+    meta = dict(doc.metadata or {})
     for p in set(pages):
         page = doc[p]
         page.set_rotation((page.rotation + angle) % 360)
+    if meta.get("title") and not (doc.metadata or {}).get("title"):
+        meta.pop("format", None)
+        meta.pop("encryption", None)
+        doc.set_metadata(meta)
 
 
 def duplicate_page(doc: fitz.Document, page: int) -> None:
     order = list(range(doc.page_count))
     order.insert(page + 1, page)
-    doc.select(order)
+    _select(doc, order)
 
 
 def extract_pages(doc: fitz.Document, pages: Sequence[int]) -> fitz.Document:
@@ -304,6 +373,148 @@ def merge(inputs: Sequence, output: str | os.PathLike | None = None) -> fitz.Doc
             out.insert_pdf(src)
         finally:
             src.close()
+    if output:
+        save_doc(out, output)
+    return out
+
+
+def _row_layout(aspects, order, W, H, gap):
+    """Rangées justifiées (ordre donné) dans une zone W x H. Renvoie (surface couverte, rects par index)."""
+    n = len(order)
+    best = (0.0, None)
+    for rows in range(1, n + 1):
+        # découpe en `rows` rangées consécutives équilibrées (somme des rapports largeur/hauteur)
+        total = sum(aspects[i] for i in order)
+        groups, cur, acc = [], [], 0.0
+        for j, i in enumerate(order):
+            cur.append(i)
+            acc += aspects[i]
+            left_items, left_rows = n - j - 1, rows - len(groups) - 1
+            if left_rows > 0 and (acc >= total * (len(groups) + 1) / rows or left_items == left_rows):
+                groups.append(cur)
+                cur = []
+        if cur:
+            groups.append(cur)
+        if len(groups) != rows:
+            continue
+        heights = [(W - gap * (len(g) - 1)) / sum(aspects[i] for i in g) for g in groups]
+        if min(heights) <= 0:
+            continue
+        tot_h = sum(heights) + gap * (rows - 1)
+        sc = min(1.0, (H - gap * (rows - 1)) / sum(heights)) if tot_h > H else 1.0
+        heights = [h * sc for h in heights]
+        tot_h = sum(heights) + gap * (rows - 1)
+        rects = {}
+        y = (H - tot_h) / 2
+        for g, h in zip(groups, heights):
+            row_w = sum(aspects[i] * h for i in g) + gap * (len(g) - 1)
+            x = (W - row_w) / 2
+            for i in g:
+                w = aspects[i] * h
+                rects[i] = (x, y, x + w, y + h)
+                x += w + gap
+            y += h + gap
+        # moyenne géométrique des surfaces : grandes images ET de tailles comparables
+        areas = [max(1e-6, (r[2] - r[0]) * (r[3] - r[1])) for r in rects.values()]
+        score = math.exp(sum(math.log(a) for a in areas) / len(areas))
+        if score > best[0]:
+            best = (score, rects)
+    return best
+
+
+def layout_images(sizes: Sequence[Sequence[float]], width: float, height: float, margin: float = 24,
+                  gap: float = 12, reorder: bool = True) -> list[list[float]]:
+    """Place des images (tailles [l, h]) sur une page width x height en couvrant le plus de surface possible,
+    sans déformation : rangées ou colonnes selon leurs proportions. Renvoie un rect par image (même ordre)."""
+    import itertools
+    n = len(sizes)
+    if not n:
+        return []
+    W, H = width - 2 * margin, height - 2 * margin
+    aspects = [max(0.01, float(w) / max(0.01, float(h))) for w, h in sizes]
+    inv = [1 / a for a in aspects]
+    orders = list(itertools.permutations(range(n))) if reorder and n <= 5 else [tuple(range(n))]
+    best = (0.0, None)
+    for k, order in enumerate(orders):
+        # l'ordre choisi par l'utilisateur est gardé sauf si un autre ordre est nettement meilleur
+        need = 1.0 if k == 0 else 1.08
+        a1, r1 = _row_layout(aspects, order, W, H, gap)
+        if a1 > best[0] * need:
+            best = (a1, r1)
+        a2, r2 = _row_layout(inv, order, H, W, gap)  # colonnes = rangées dans le repère transposé
+        if a2 > best[0] * need:
+            best = (a2, {i: (r[1], r[0], r[3], r[2]) for i, r in r2.items()})
+    rects = best[1]
+    return [[round(margin + rects[i][0], 2), round(margin + rects[i][1], 2), round(margin + rects[i][2], 2),
+             round(margin + rects[i][3], 2)] for i in range(n)]
+
+
+def compose_images_page(doc: fitz.Document, images: Sequence, at: int | None = None, page_size="a4",
+                        margin: float = 24, gap: float = 12, movable: bool = True) -> int:
+    """Nouvelle page avec plusieurs images disposées automatiquement (orientation de la page choisie pour
+    perdre le moins de place). movable : images en annotations, déplaçables ensuite. Renvoie l'index."""
+    images = [str(i) for i in images]
+    for im in images:
+        if not os.path.exists(im):
+            raise PdfError(f"Image introuvable : {im}")
+    sizes = [_image_size_pt(im) for im in images]
+    w, h = _resolve_size(doc, page_size, at)
+    candidates = [(w, h)] if isinstance(page_size, (list, tuple)) or str(page_size).lower() == "same" \
+        else [(min(w, h), max(w, h)), (max(w, h), min(w, h))]
+
+    def score(dim):
+        rs = layout_images(sizes, dim[0], dim[1], margin, gap)
+        areas = [max(1e-6, (r[2] - r[0]) * (r[3] - r[1])) for r in rs]
+        return math.exp(sum(math.log(a) for a in areas) / len(areas)), rs
+
+    (pw, ph), (_, rects) = max(((d, score(d)) for d in candidates), key=lambda t: t[1][0])
+    pno = -1 if at is None else at
+    page = doc.new_page(pno=pno, width=pw, height=ph)
+    for im, r in zip(images, rects):
+        rect = fitz.Rect(r)
+        if movable:
+            a = page.add_stamp_annot(rect, stamp=im)
+            a.set_info(title="PDUtil", subject="Image", content=os.path.basename(im))
+            a.set_flags(fitz.PDF_ANNOT_IS_PRINT)
+            a.update()
+        else:
+            page.insert_image(rect, filename=im, keep_proportion=True)
+    return (doc.page_count - 1) if at is None else at
+
+
+def assemble(items: Sequence[dict], output: str | os.PathLike | None = None, page_size="a4",
+             margin: float = 24, gap: float = 12) -> fitz.Document:
+    """Construit un PDF page par page. items (dans l'ordre voulu) :
+    {"path": "a.pdf", "page": 3}  (page 1-based d'un PDF) · {"path": "photo.jpg"} (image seule sur une page)
+    · {"images": ["a.jpg", "b.png"]} (plusieurs images sur la même page). Option "rotate": 90/180/270."""
+    out = fitz.open()
+    cache: dict[str, fitz.Document] = {}
+    try:
+        for it in items:
+            if it.get("images"):
+                ims = list(it["images"])
+                if len(ims) == 1:
+                    insert_image_page(out, ims[0], page_size=page_size)
+                else:
+                    compose_images_page(out, ims, page_size=page_size, margin=margin, gap=gap)
+            else:
+                path = str(it["path"])
+                if is_image(path):
+                    insert_image_page(out, path, page_size=page_size)
+                else:
+                    if path not in cache:
+                        cache[path] = open_doc(path, it.get("password"))
+                    src = cache[path]
+                    p = int(it.get("page", 1)) - 1
+                    if not 0 <= p < src.page_count:
+                        raise PdfError(f"{Path(path).name} n'a pas de page {p + 1}.")
+                    out.insert_pdf(src, from_page=p, to_page=p)
+            if it.get("rotate"):
+                pg = out[-1]
+                pg.set_rotation((pg.rotation + int(it["rotate"])) % 360)
+    finally:
+        for d in cache.values():
+            d.close()
     if output:
         save_doc(out, output)
     return out
@@ -373,7 +584,7 @@ def insert_image_page(doc: fitz.Document, image_path, at: int | None = None, pag
 
 
 def insert_image(doc: fitz.Document, page: int, image_path, rect: Sequence[float] | None = None,
-                 keep_proportion: bool = True, behind: bool = False) -> list[float]:
+                 keep_proportion: bool = True, behind: bool = False, movable: bool = False):
     """Pose une image sur une page existante. rect = [x0, y0, x1, y1] (points, espace visible).
 
     Sans rect : l'image est centrée, à sa taille naturelle (réduite pour tenir dans 60 % de la page).
@@ -389,6 +600,13 @@ def insert_image(doc: fitz.Document, page: int, image_path, rect: Sequence[float
         w, h = iw * s, ih * s
         rect = [(pw - w) / 2, (ph - h) / 2, (pw + w) / 2, (ph + h) / 2]
     target = _to_page_rect(pg, rect)
+    if movable and not behind and pg.rotation == 0:
+        # image posée comme annotation : déplaçable / redimensionnable, intégrée avec « Aplatir »
+        a = pg.add_stamp_annot(target, stamp=image_path)
+        a.set_info(title="PDUtil", subject="Image", content=os.path.basename(image_path))
+        a.set_flags(fitz.PDF_ANNOT_IS_PRINT)
+        a.update()
+        return _rect_list(a.rect), a.xref
     pg.insert_image(target, filename=image_path, keep_proportion=keep_proportion,
                     overlay=not behind, rotate=pg.rotation)
     return _rect_list(fitz.Rect(rect))
@@ -434,7 +652,25 @@ def _finish(annot, color_=None, fill=None, width=None, opacity=None, author=None
 def text_box_size(text: str, fontsize: float, fontname: str = "helv") -> tuple[float, float]:
     lines = text.split("\n") or [""]
     w = max(fitz.get_text_length(line, fontname=fontname, fontsize=fontsize) for line in lines)
-    return w + fontsize * 0.9 + 4, len(lines) * fontsize * 1.25 + fontsize * 0.6 + 4
+    # marges internes d'une annotation FreeText + petite réserve (métriques arrondies par les lecteurs)
+    return w * 1.04 + fontsize * 1.2 + 8, len(lines) * fontsize * 1.25 + fontsize * 0.7 + 6
+
+
+def wrap_text(text: str, fontsize: float, width: float, fontname: str = "helv") -> list[str]:
+    """Découpe le texte en lignes qui tiennent dans `width` (largeur utile)."""
+    out = []
+    for para in text.split("\n"):
+        words = para.split(" ")
+        line = ""
+        for w in words:
+            cand = (line + " " + w) if line else w
+            if line and fitz.get_text_length(cand, fontname=fontname, fontsize=fontsize) > width:
+                out.append(line)
+                line = w
+            else:
+                line = cand
+        out.append(line)
+    return out
 
 
 FONTS = {"helv": "Helv", "helvetica": "Helv", "sans": "Helv", "cour": "Cour", "courier": "Cour",
@@ -450,8 +686,18 @@ def add_text(doc, page: int, x: float, y: float, text: str, fontsize: float = 12
     pg = doc[page]
     fname = FONTS.get(str(font).lower(), "Helv")
     tw, th = text_box_size(text, fontsize, {"Helv": "helv", "Cour": "cour", "TiRo": "tiro"}[fname])
-    w = width or tw
-    h = height or th
+    fn = {"Helv": "helv", "Cour": "cour", "TiRo": "tiro"}[fname]
+    vis = fitz.Rect(pg.rect)  # zone visible
+    vis.normalize()
+    max_w = max(vis.x1 - 28 - x, fontsize * 4)
+    w = width or min(tw, max_w)
+    if height:
+        h = height
+    else:
+        inner = w - fontsize * 1.2 - 8
+        h = len(wrap_text(text, fontsize, inner / 1.04, fn)) * fontsize * 1.25 + fontsize * 0.7 + 6
+    if border and not border_width:
+        border_width = 1
     rect = _to_page_rect(pg, [x, y, x + w, y + h])
     annot = pg.add_freetext_annot(
         rect, text, fontsize=fontsize, fontname=fname, text_color=color(color_),
@@ -459,12 +705,32 @@ def add_text(doc, page: int, x: float, y: float, text: str, fontsize: float = 12
         border_width=border_width or 0,
     )
     if border and border_width:
-        annot.set_colors(stroke=color(border))
+        bc = color(border)
+        if bc is not None:
+            doc.xref_set_key(annot.xref, "PDUtilBC", "[" + " ".join(f"{v:g}" for v in bc) + "]")
     if opacity is not None:
         annot.set_opacity(float(opacity))
     annot.set_info(title="PDUtil")
     annot.update(text_color=color(color_), fill_color=color(fill))
+    _freetext_border(doc, annot)
     return annot.xref
+
+
+def _freetext_border(doc, annot) -> None:
+    """Couleur de bordure d'une zone de texte (MuPDF dessine sinon la bordure couleur du texte)."""
+    try:
+        kind, val = doc.xref_get_key(annot.xref, "PDUtilBC")
+        if kind != "array":
+            return
+        rgb = val.strip("[] ").split()
+        import re
+        ap = annot._getAP()
+        new = re.sub(rb"^([\d.\-]+ [\d.\-]+ [\d.\-]+) RG", (" ".join(rgb) + " RG").encode(), ap, count=1,
+                     flags=re.M)
+        if new != ap:
+            annot._setAP(new)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 LINE_ENDS = {
@@ -519,10 +785,11 @@ def add_markup(doc, page: int, kind: str = "highlight", rect: Sequence[float] | 
     """Surlignage / soulignement / barré / vaguelette sur une zone ou sur toutes les occurrences d'un texte."""
     pg = doc[page]
     if text:
-        quads = pg.search_for(text, quads=True)
-        if not quads:
+        pt = textedit.PageText(pg)
+        matches = pt.find(text)
+        if not matches:
             raise PdfError(f"Texte « {text} » introuvable page {page + 1}.")
-        targets = quads
+        targets = [[r.quad for r in pt.line_rects(m)] for m in matches]
     elif rect:
         targets = [_to_page_rect(pg, rect)]
     else:
@@ -546,13 +813,54 @@ def add_note(doc, page: int, x, y, text: str, icon: str = "Comment", color_="yel
     return _finish(a, color_)
 
 
+FAMILY_ALIASES = {"helv": "sans", "helvetica": "sans", "arial": "sans", "sans": "sans",
+                  "times": "serif", "tiro": "serif", "serif": "serif", "cour": "mono", "courier": "mono",
+                  "mono": "mono", "calibri": "calibri", "verdana": "verdana", "georgia": "georgia",
+                  "tahoma": "tahoma", "segoe": "segoe", "trebuchet": "trebuchet"}
+
+
 def add_stamp_text(doc, page: int, x, y, text: str, fontsize: float = 12, color_="black",
-                   font: str = "helv", rotate: int = 0) -> None:
-    """Texte écrit directement dans le contenu de la page (non modifiable, pas une annotation)."""
+                   font: str = "helv", rotate: int = 0, bold: bool = False, italic: bool = False,
+                   align: str = "left", width: float | None = None) -> dict:
+    """Texte écrit directement dans le contenu de la page (pas une annotation).
+
+    Polices Windows complètes (€, œ, —, ✓…). (x, y) = coin haut-gauche de la 1re ligne.
+    """
     pg = doc[page]
-    pg.insert_text(_to_page_point(pg, x, y + fontsize), text, fontsize=fontsize,
-                   fontname=FONTS.get(font.lower(), "Helv").lower(), color=color(color_),
-                   rotate=(rotate + pg.rotation) % 360)
+    fam = FAMILY_ALIASES.get(str(font).lower(), "sans")
+    st = textedit.Style(float(fontsize), color(color_) or (0, 0, 0), bool(bold), bool(italic), fam)
+    if pg.rotation or rotate:
+        # cas rare : texte tourné -> moteur simple
+        pg.insert_text(_to_page_point(pg, x, y + fontsize), text, fontsize=fontsize,
+                       fontname=textedit.BASE14.get(fam, "helv"), color=st.color,
+                       rotate=(rotate + pg.rotation) % 360)
+        return {"lines": text.count("\n") + 1}
+    lines = text.split("\n")
+    if width:
+        wrapped = []
+        for ln in lines:
+            cur = ""
+            for w in ln.split(" "):
+                cand = (cur + " " + w) if cur else w
+                if cur and textedit.text_width(cand, st) > width:
+                    wrapped.append(cur)
+                    cur = w
+                else:
+                    cur = cand
+            wrapped.append(cur)
+        lines = wrapped
+    asc = st.font().ascender or 0.9
+    base = y + fontsize * asc
+    box_w = width or max(textedit.text_width(ln, st) for ln in lines)
+    right = x
+    for ln in lines:
+        lw = textedit.text_width(ln, st)
+        a = str(align).lower()
+        lx = x + (box_w - lw if a in ("right", "droite") else (box_w - lw) / 2 if a in ("center", "centre") else 0)
+        right = max(right, textedit.write_text(pg, lx, base, ln, st))
+        base += fontsize * 1.25
+    return {"lines": len(lines), "rect": [round(x, 2), round(y, 2), round(max(right, x + box_w), 2),
+                                          round(base - fontsize * 1.25 + fontsize * 0.3, 2)]}
 
 
 ANNOT_TYPES_FR = {
@@ -570,11 +878,12 @@ def list_annotations(doc, pages: Iterable[int] | None = None) -> list[dict]:
         for a in pg.annots() or []:
             r = a.rect * pg.rotation_matrix
             r.normalize()
+            is_img = a.type[0] == fitz.PDF_ANNOT_STAMP and a.info.get("subject") == "Image"
             out.append({
                 "page": p + 1,
                 "id": a.xref,
                 "type": a.type[1],
-                "type_fr": ANNOT_TYPES_FR.get(a.type[1], a.type[1]),
+                "type_fr": "image" if is_img else ANNOT_TYPES_FR.get(a.type[1], a.type[1]),
                 "rect": _rect_list(r),
                 "content": a.info.get("content", ""),
                 "color": color_hex(a.colors.get("stroke")),
@@ -616,46 +925,221 @@ def annotation_at(doc, page: int, x: float, y: float, tolerance: float = 4) -> i
     return best
 
 
+TEXT_BOUND = {fitz.PDF_ANNOT_HIGHLIGHT, fitz.PDF_ANNOT_UNDERLINE, fitz.PDF_ANNOT_STRIKE_OUT,
+              fitz.PDF_ANNOT_SQUIGGLY, fitz.PDF_ANNOT_CARET}
+VERTEX_TYPES = {fitz.PDF_ANNOT_LINE, fitz.PDF_ANNOT_INK, fitz.PDF_ANNOT_POLYGON, fitz.PDF_ANNOT_POLY_LINE}
+FIXED_SIZE = {fitz.PDF_ANNOT_TEXT, fitz.PDF_ANNOT_FILE_ATTACHMENT, fitz.PDF_ANNOT_SOUND}
+
+
+def _annot_or_fail(pg: fitz.Page, xref: int):
+    for a in pg.annots() or []:
+        if a.xref == xref:
+            return a
+    raise PdfError(f"Annotation {xref} introuvable page {pg.number + 1}.")
+
+
+def _recreate(pg: fitz.Page, a, vertices) -> int:
+    """Recrée une annotation définie par ses sommets (ligne, dessin, polygone) : vertices en espace page."""
+    t = a.type[0]
+    colors, border, opacity, info = a.colors, a.border, a.opacity, a.info
+    ends = a.line_ends if t == fitz.PDF_ANNOT_LINE else None
+    pg.delete_annot(a)
+    if t == fitz.PDF_ANNOT_LINE:
+        n = pg.add_line_annot(fitz.Point(vertices[0]), fitz.Point(vertices[1]))
+        if ends:
+            n.set_line_ends(*ends)
+    elif t == fitz.PDF_ANNOT_INK:
+        n = pg.add_ink_annot([[tuple(p) for p in st] for st in vertices])
+    elif t == fitz.PDF_ANNOT_POLYGON:
+        n = pg.add_polygon_annot([fitz.Point(p) for p in vertices])
+    else:
+        n = pg.add_polyline_annot([fitz.Point(p) for p in vertices])
+    n.set_colors(stroke=colors.get("stroke"), fill=colors.get("fill"))
+    if border and border.get("width"):
+        n.set_border(width=border["width"])
+    if opacity is not None and 0 <= opacity < 1:
+        n.set_opacity(opacity)
+    n.set_info(info)
+    n.update()
+    return n.xref
+
+
+def transform_annotation(doc, page: int, xref: int, fn) -> int:
+    """Applique fn(Point visible) -> Point visible à la géométrie d'une annotation. Renvoie son id."""
+    pg = doc[page]
+    a = _annot_or_fail(pg, xref)
+    t = a.type[0]
+    if t in TEXT_BOUND:
+        raise PdfError("Cette annotation est liée au texte (surlignage, barré, correction) : elle ne se déplace "
+                       "pas. Supprime-la puis refais-la au bon endroit.")
+    rm, drm = pg.rotation_matrix, pg.derotation_matrix
+
+    def tp(p):
+        return tuple(fn(fitz.Point(p) * rm) * drm)
+
+    if t in VERTEX_TYPES:
+        if t == fitz.PDF_ANNOT_INK:
+            verts = [[tp(p) for p in st] for st in a.vertices]
+        else:
+            verts = [tp(p) for p in a.vertices]
+        return _recreate(pg, a, verts)
+    r = a.rect * rm
+    r.normalize()
+    if t in FIXED_SIZE:  # icône de note : on ne déplace que le coin
+        p0 = fn(r.tl)
+        nr = fitz.Rect(p0.x, p0.y, p0.x + r.width, p0.y + r.height)
+    else:
+        nr = fitz.Rect(fn(r.tl), fn(r.br))
+        nr.normalize()
+    target = _to_page_rect(pg, nr)
+    # MuPDF agrandit le cadre de la marge du trait (/RD) à chaque mise à jour : on la retire d'abord,
+    # sinon l'annotation grossit à chaque déplacement.
+    try:
+        kind, val = doc.xref_get_key(a.xref, "RD")
+        if kind == "array":
+            l_, t_, r_, b_ = (float(v) for v in val.strip("[]").split())
+            if target.width > l_ + r_ + 1 and target.height > t_ + b_ + 1:
+                target = fitz.Rect(target.x0 + l_, target.y0 + t_, target.x1 - r_, target.y1 - b_)
+    except Exception:  # noqa: BLE001
+        pass
+    a.set_rect(target)
+    a.update()
+    if t == fitz.PDF_ANNOT_FREE_TEXT:
+        _freetext_border(doc, a)
+    return a.xref
+
+
 def move_annotation(doc, page: int, xref: int, dx: float, dy: float) -> int:
     """Déplace une annotation de (dx, dy) points (espace visible). Renvoie son (nouvel) identifiant."""
+    return transform_annotation(doc, page, xref, lambda p: fitz.Point(p.x + dx, p.y + dy))
+
+
+def resize_annotation(doc, page: int, xref: int, rect: Sequence[float]) -> int:
+    """Redimensionne une annotation pour qu'elle occupe `rect` (espace visible). Un dessin, un polygone ou une
+    ligne sont mis à l'échelle. Renvoie son (nouvel) identifiant."""
     pg = doc[page]
-    v = fitz.Point(dx, dy) * pg.derotation_matrix - fitz.Point(0, 0) * pg.derotation_matrix
-    for a in pg.annots() or []:
-        if a.xref != xref:
-            continue
-        t = a.type[0]
-        if t in (fitz.PDF_ANNOT_LINE, fitz.PDF_ANNOT_INK, fitz.PDF_ANNOT_POLYGON, fitz.PDF_ANNOT_POLY_LINE):
-            # Ces types sont définis par leurs sommets : on les recrée décalés.
-            colors, border, opacity = a.colors, a.border, a.opacity
-            info = a.info
-            if t == fitz.PDF_ANNOT_LINE:
-                v0, v1 = a.vertices[0], a.vertices[1]
-                ends = a.line_ends
-                pg.delete_annot(a)
-                n = pg.add_line_annot(fitz.Point(v0) + v, fitz.Point(v1) + v)
-                if ends:
-                    n.set_line_ends(*ends)
-            elif t == fitz.PDF_ANNOT_INK:
-                strokes = [[(p[0] + v.x, p[1] + v.y) for p in s] for s in a.vertices]
-                pg.delete_annot(a)
-                n = pg.add_ink_annot(strokes)
-            else:
-                pts = [fitz.Point(p) + v for p in a.vertices]
-                pg.delete_annot(a)
-                n = pg.add_polygon_annot(pts) if t == fitz.PDF_ANNOT_POLYGON else pg.add_polyline_annot(pts)
-            n.set_colors(stroke=colors.get("stroke"), fill=colors.get("fill"))
-            if border and border.get("width"):
-                n.set_border(width=border["width"])
-            if opacity is not None and opacity >= 0:
-                n.set_opacity(opacity)
-            n.set_info(info)
-            n.update()
-            return n.xref
-        r = a.rect
-        a.set_rect(fitz.Rect(r.x0 + v.x, r.y0 + v.y, r.x1 + v.x, r.y1 + v.y))
-        a.update()
+    a = _annot_or_fail(pg, xref)
+    old = a.rect * pg.rotation_matrix
+    old.normalize()
+    new = fitz.Rect(rect)
+    new.normalize()
+    if new.width < 2 or new.height < 2:
+        raise PdfError("Taille trop petite.")
+    sx = new.width / old.width if old.width > 0.01 else 1
+    sy = new.height / old.height if old.height > 0.01 else 1
+    return transform_annotation(doc, page, xref,
+                                lambda p: fitz.Point(new.x0 + (p.x - old.x0) * sx, new.y0 + (p.y - old.y0) * sy))
+
+
+def set_line_points(doc, page: int, xref: int, x1: float, y1: float, x2: float, y2: float) -> int:
+    """Change les extrémités d'une ligne ou d'une flèche (espace visible). Renvoie son nouvel identifiant."""
+    pg = doc[page]
+    a = _annot_or_fail(pg, xref)
+    if a.type[0] != fitz.PDF_ANNOT_LINE:
+        raise PdfError("Cette annotation n'est pas une ligne ni une flèche.")
+    return _recreate(pg, a, [tuple(_to_page_point(pg, x1, y1)), tuple(_to_page_point(pg, x2, y2))])
+
+
+def line_points(doc, page: int, xref: int) -> list[float] | None:
+    """[x1, y1, x2, y2] (espace visible) d'une ligne / flèche, sinon None."""
+    pg = doc[page]
+    a = _annot_or_fail(pg, xref)
+    if a.type[0] != fitz.PDF_ANNOT_LINE:
+        return None
+    p, q = (fitz.Point(v) * pg.rotation_matrix for v in a.vertices[:2])
+    return [round(p.x, 2), round(p.y, 2), round(q.x, 2), round(q.y, 2)]
+
+
+_UNSET = object()
+
+
+def set_annotation_style(doc, page: int, xref: int, color_=_UNSET, fill=_UNSET, width=None, opacity=None) -> int:
+    """Change la couleur (trait ou texte), le remplissage ("none" = transparent), l'épaisseur ou l'opacité."""
+    pg = doc[page]
+    a = _annot_or_fail(pg, xref)
+    t = a.type[0]
+    if t == fitz.PDF_ANNOT_FREE_TEXT:
+        kw = {}
+        if color_ is not _UNSET and color_ is not None:
+            kw["text_color"] = color(color_)
+        if fill is not _UNSET:
+            kw["fill_color"] = color(fill)
+        if width is not None:
+            a.set_border(width=float(width))
+        if opacity is not None:
+            a.set_opacity(float(opacity))
+        a.update(**kw)
+        _freetext_border(doc, a)
         return a.xref
-    raise PdfError(f"Annotation {xref} introuvable page {page + 1}.")
+    stroke = a.colors.get("stroke")
+    fl = a.colors.get("fill")
+    if color_ is not _UNSET and color_ is not None:
+        stroke = color(color_)
+        if t == fitz.PDF_ANNOT_LINE and fl:  # pointes de flèche pleines
+            fl = stroke
+    if fill is not _UNSET and t in (fitz.PDF_ANNOT_SQUARE, fitz.PDF_ANNOT_CIRCLE, fitz.PDF_ANNOT_POLYGON):
+        fl = color(fill)
+    a.set_colors(stroke=stroke, fill=fl if fl else [])
+    if width is not None and t not in TEXT_BOUND:
+        a.set_border(width=float(width))
+    if opacity is not None:
+        a.set_opacity(float(opacity))
+    a.update()
+    return a.xref
+
+
+def duplicate_annotation(doc, page: int, xref: int, to_page: int | None = None, dx: float | None = None,
+                         dy: float | None = None) -> int:
+    """Copie une annotation : sur la même page (décalée de 14 pt par défaut) ou sur to_page (même endroit par
+    défaut), puis décalée de (dx, dy)."""
+    src_pg = doc[page]
+    a = _annot_or_fail(src_pg, xref)
+    if a.type[0] in TEXT_BOUND:
+        raise PdfError("Les annotations liées au texte (surlignage, barré, corrections) ne se dupliquent pas.")
+    target = page if to_page is None else to_page
+    if doc[target].rotation != src_pg.rotation:
+        raise PdfError("Copie impossible entre deux pages d'orientation différente.")
+    new = doc.get_new_xref()
+    doc.update_object(new, doc.xref_object(xref, compressed=False))
+    for key in ("Popup", "NM", "IRT", "Parent", "AP"):
+        doc.xref_set_key(new, key, "null")
+    # copie profonde des apparences (sinon les deux annotations partageraient le même dessin)
+    for state in ("N", "D", "R"):
+        t, v = doc.xref_get_key(xref, f"AP/{state}")
+        if t != "xref":
+            continue
+        s = int(v.split()[0])
+        ns = doc.get_new_xref()
+        doc.update_object(ns, doc.xref_object(s, compressed=False))
+        for k in ("Filter", "DecodeParms", "Length"):
+            doc.xref_set_key(ns, k, "null")
+        doc.update_stream(ns, doc.xref_stream(s), compress=True)
+        doc.xref_set_key(new, f"AP/{state}", f"{ns} 0 R")
+    tpg = doc[target]
+    doc.xref_set_key(new, "P", f"{tpg.xref} 0 R")
+    t, v = doc.xref_get_key(tpg.xref, "Annots")
+    if t == "xref":
+        arr_x = int(v.split()[0])
+        arr = doc.xref_object(arr_x, compressed=True).strip()
+        doc.update_object(arr_x, arr[:-1].rstrip() + f" {new} 0 R]")
+    elif t == "array":
+        doc.xref_set_key(tpg.xref, "Annots", v[:-1].rstrip() + f" {new} 0 R]")
+    else:
+        doc.xref_set_key(tpg.xref, "Annots", f"[{new} 0 R]")
+    # MuPDF garde la page chargée tant qu'un objet Python la référence : on lâche nos références
+    # pour que la liste d'annotations soit relue avec la copie.
+    del a, src_pg, tpg
+    import gc
+    gc.collect()
+    same = to_page is None or to_page == page
+    dx = (14 if same else 0) if dx is None else dx
+    dy = (14 if same else 0) if dy is None else dy
+    if dx or dy:
+        return move_annotation(doc, target, new, dx, dy)
+    # force la (re)génération de l'apparence sur la page cible
+    if new not in [x.xref for x in doc[target].annots() or []]:
+        raise PdfError("Copie impossible : la page est en cours d'utilisation. Réessaie.")
+    return new
 
 
 def annotation_info(doc, page: int, xref: int) -> dict | None:
@@ -683,13 +1167,21 @@ def set_annotation_text(doc, page: int, xref: int, text: str) -> None:
             continue
         if a.type[0] == fitz.PDF_ANNOT_FREE_TEXT:
             fs = _freetext_fontsize(doc, xref)
-            w, h = text_box_size(text, fs)
+            w, _ = text_box_size(text, fs)
             r = a.rect * pg.rotation_matrix
             r.normalize()
-            new = fitz.Rect(r.x0, r.y0, r.x0 + max(w, r.width), r.y0 + max(h, r.height))
+            vis = fitz.Rect(pg.rect)
+            vis.normalize()
+            max_w = max(vis.x1 - 28 - r.x0, fs * 4)
+            new_w = min(max(w, r.width), max_w)
+            inner = new_w - fs * 1.2 - 8
+            h = len(wrap_text(text, fs, inner / 1.04)) * fs * 1.25 + fs * 0.7 + 6
+            new = fitz.Rect(r.x0, r.y0, r.x0 + new_w, r.y0 + max(h, r.height if new_w == r.width else h))
             a.set_rect(_to_page_rect(pg, new))
         a.set_info(content=text)
         a.update()
+        if a.type[0] == fitz.PDF_ANNOT_FREE_TEXT:
+            _freetext_border(doc, a)
         return
     raise PdfError(f"Annotation {xref} introuvable page {page + 1}.")
 
@@ -845,8 +1337,9 @@ def add_review_mark(doc, page: int, kind: str, rect: Sequence[float] | None = No
                     author: str = "Utilisateur") -> int:
     """Crée une marque de correction.
 
-    delete / replace / comment : cible = `words` (liste de mots PyMuPDF), ou `text` (n-ième occurrence),
-    ou les mots dans `rect`. insert : au point (x, y) ou juste après `after_text`.
+    delete / replace / comment : cible = `words` (mots PyMuPDF, sélection de l'appli), ou `text`
+    (n-ième occurrence, au caractère près, accents/casse ignorés, peut couvrir plusieurs lignes),
+    ou le texte dans `rect`. insert : au point (x, y) ou juste après `after_text`.
     """
     if kind not in REVIEW_KINDS:
         raise PdfError(f"Type de correction inconnu : {kind} (delete, replace, insert, comment)")
@@ -854,35 +1347,35 @@ def add_review_mark(doc, page: int, kind: str, rect: Sequence[float] | None = No
     style, col, _ = REVIEW_KINDS[kind]
     if kind == "insert":
         if after_text:
-            hits = pg.search_for(after_text)
+            pt_ = textedit.PageText(pg)
+            hits = pt_.find(after_text)
             if len(hits) < occurrence:
                 raise PdfError(f"Texte « {after_text} » introuvable page {page + 1}.")
-            h = hits[occurrence - 1]
-            pt = fitz.Point(h.x1, (h.y0 + h.y1) / 2)
+            last = pt_.chars[hits[occurrence - 1][-1]].bbox
+            pt = fitz.Point(last.x1, (last.y0 + last.y1) / 2)
         elif point is not None:
             pt = _to_page_point(pg, *point)
         else:
             raise PdfError("Pour une insertion, indique x/y ou after_text.")
-        a = pg.add_caret_annot(pt)
+        # le signe ^ (20 x 14 pt) est centré sur le point d'insertion
+        a = pg.add_caret_annot(fitz.Point(pt.x - 9, pt.y - 6.5))
         a.set_colors(stroke=color(col))
         a.set_info(content=replacement or comment or "", subject=_review_subject(kind), title=author)
         a.update()
         return a.xref
-    if words is None:
-        if text:
-            hits = pg.search_for(text)
-            if len(hits) < occurrence:
-                raise PdfError(f"Texte « {text} » introuvable page {page + 1}.")
-            # la recherche peut couvrir plusieurs lignes : on regroupe les rectangles consécutifs
-            target = hits[occurrence - 1]
-            words = _words_in(pg, fitz.Rect(target.x0 - 1, target.y0 - 1, target.x1 + 1, target.y1 + 1))
-            if not words:
-                quads = [target]
-        elif rect is not None:
-            words = select_words(doc, page, rect)
-        else:
-            raise PdfError("Indique le texte visé (text) ou une zone (rect).")
-    rects = _line_rects(words) if words else (quads if text else [])
+    if words is not None:
+        rects = _line_rects(words)
+    elif text:
+        pt_ = textedit.PageText(pg)
+        hits = pt_.find(text)
+        if len(hits) < occurrence:
+            raise PdfError(f"Texte « {text} » introuvable page {page + 1}"
+                           + (f" ({len(hits)} occurrence(s))." if hits else "."))
+        rects = pt_.line_rects(hits[occurrence - 1])
+    elif rect is not None:
+        rects = _line_rects(select_words(doc, page, rect))
+    else:
+        raise PdfError("Indique le texte visé (text) ou une zone (rect).")
     if not rects:
         raise PdfError("Aucun texte sous la zone indiquée.")
     quads_ = [r.quad for r in rects]
@@ -901,25 +1394,16 @@ def _annot_quads(a) -> list[fitz.Rect]:
     return [fitz.Quad(v[i:i + 4]).rect for i in range(0, len(v) - 3, 4)]
 
 
-def _mark_words(pg, a, words=None) -> list:
-    words = words if words is not None else pg.get_text("words", sort=True)
-    out = []
-    for r in _annot_quads(a):
-        out += _words_in(pg, fitz.Rect(r.x0 - 1, r.y0 - 2, r.x1 + 1, r.y1 + 2), words)
-    seen, uniq = set(), []
-    for w in out:
-        k = tuple(w[:4])
-        if k not in seen:
-            seen.add(k)
-            uniq.append(w)
-    return uniq
+def _mark_chars(pt: "textedit.PageText", a) -> list[int]:
+    """Caractères exacts couverts par une marque (barré / surlignage)."""
+    return pt.chars_in(_annot_quads(a), tol=0.6)
 
 
 def review_marks(doc, pages: Iterable[int] | None = None, status: str | None = None) -> list[dict]:
     out = []
     for p in pages if pages is not None else range(doc.page_count):
         pg = doc[p]
-        words = None
+        pt = None
         for a in pg.annots() or []:
             parsed = _parse_subject(a.info.get("subject", ""))
             if not parsed:
@@ -927,18 +1411,24 @@ def review_marks(doc, pages: Iterable[int] | None = None, status: str | None = N
             kind, st = parsed
             if status and status != "all" and st != status:
                 continue
-            if words is None:
-                words = pg.get_text("words", sort=True)
+            if pt is None:
+                pt = textedit.PageText(pg)
             r = a.rect * pg.rotation_matrix
             r.normalize()
             item = {"page": p + 1, "id": a.xref, "kind": kind, "kind_fr": REVIEW_KINDS[kind][2], "status": st,
                     "status_fr": STATUS_FR[st], "author": a.info.get("title", ""), "rect": _rect_list(r)}
             if kind == "insert":
-                near = _words_in(pg, fitz.Rect(a.rect.x0 - 60, a.rect.y0 - 4, a.rect.x1 + 60, a.rect.y1 + 4), words)
-                item["context"] = words_text(near)
+                c = fitz.Point((a.rect.x0 + a.rect.x1) / 2, (a.rect.y0 + a.rect.y1) / 2)
+                idx = pt.insertion_index(c)
+                line = pt.chars[min(max(idx, 1), len(pt.chars)) - 1].line if pt.chars else None
+                before = [i for i in range(max(0, idx - 60), idx) if pt.chars[i].line == line]
+                after = [i for i in range(idx, min(len(pt.chars), idx + 60)) if pt.chars[i].line == line]
+                b_words = pt.text_of(before).split(" ")[-6:]
+                a_words = pt.text_of(after).split(" ")[:6]
+                item["context"] = (" ".join(b_words) + " ^ " + " ".join(a_words)).strip()
                 item["insert_text"] = a.info.get("content", "")
             else:
-                item["text"] = words_text(_mark_words(pg, a, words))
+                item["text"] = pt.text_of(_mark_chars(pt, a))
                 if kind == "replace":
                     item["replacement"] = a.info.get("content", "")
                 else:
@@ -970,80 +1460,16 @@ def set_review_status(doc, page: int, xref: int, status: str) -> None:
     a.update()
 
 
-def _span_style(pg, word) -> tuple[float, tuple, fitz.Point | None]:
-    """Taille, couleur et ligne de base du texte d'origine sous un mot."""
-    wr = fitz.Rect(word[:4])
-    try:
-        for b in pg.get_text("dict", clip=wr)["blocks"]:
-            for line in b.get("lines", []):
-                for s in line["spans"]:
-                    if fitz.Rect(s["bbox"]).intersects(wr) and s["text"].strip():
-                        c = s["color"]
-                        rgb = ((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255
-                        return s["size"], rgb, fitz.Point(wr.x0, s["origin"][1])
-    except Exception:  # noqa: BLE001
-        pass
-    h = wr.height
-    return h * 0.8, (0, 0, 0), fitz.Point(wr.x0, wr.y1 - h * 0.22)
+def apply_review_mark(doc, page: int, xref: int, reflow: str = "auto") -> dict:
+    """Applique une marque : suppression, remplacement ou insertion réelle dans le texte du PDF.
 
-
-def _redaction_shifts_text(doc, page: int, rects: list) -> bool:
-    """Teste la suppression sur une copie de la page : True si du texte restant se déplace."""
-    tmp = fitz.open()
-    try:
-        tmp.insert_pdf(doc, from_page=page, to_page=page, annots=False)
-        pg = tmp[0]
-        before = pg.get_text("words")
-        targets = [fitz.Rect(r) for r in rects]
-
-        def removed(w):
-            c = fitz.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2)
-            return any(t.contains(c) for t in targets)
-
-        for r in targets:
-            pg.add_redact_annot(r, fill=False, cross_out=False)
-        pg.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
-        after = {(w[4], round(w[1], 1)): w for w in pg.get_text("words")}
-        for w in before:
-            if removed(w):
-                continue
-            a = after.get((w[4], round(w[1], 1)))
-            if a is None or abs(a[0] - w[0]) > 0.3:
-                # le mot a disparu ou bougé : on vérifie qu'aucun mot identique n'est resté en place
-                same = [x for x in pg.get_text("words") if x[4] == w[4] and abs(x[0] - w[0]) <= 0.3
-                        and abs(x[1] - w[1]) <= 0.5]
-                if not same:
-                    return True
-        return False
-    finally:
-        tmp.close()
-
-
-def _background_color(pg, rect: fitz.Rect) -> tuple:
-    """Couleur dominante autour d'une zone (pour masquer proprement sur fond coloré)."""
-    try:
-        r = fitz.Rect(rect.x0 - 2, rect.y0 - 2, rect.x1 + 2, rect.y1 + 2) & pg.rect
-        pix = pg.get_pixmap(clip=r, dpi=36, alpha=False, annots=False)
-        counts: dict[tuple, int] = {}
-        n = pix.n
-        data = pix.samples
-        for i in range(0, len(data) - n + 1, n):
-            key = tuple(data[i:i + 3])
-            counts[key] = counts.get(key, 0) + 1
-        best = max(counts, key=counts.get)
-        return tuple(v / 255 for v in best)
-    except Exception:  # noqa: BLE001
-        return (1, 1, 1)
-
-
-def apply_review_mark(doc, page: int, xref: int) -> dict:
-    """Applique une marque : supprime le texte barré (et écrit le remplacement).
-
-    Méthode « suppression » : le texte est réellement retiré du PDF.
-    Si la suppression ferait bouger le texte voisin (cas de certains PDF), méthode « masquage » :
-    le passage est recouvert de la couleur du fond et le remplacement écrit par-dessus.
-    Le texte n'est jamais « reflué » : la place libérée reste vide (limite du format PDF).
+    Le nouveau texte reprend le style d'origine (taille, couleur, gras/italique, famille). S'il ne tient pas
+    à sa place, la fin du paragraphe est recomposée (les lignes suivantes se décalent) ; le résultat
+    signale un éventuel débordement ou le blanc laissé en fin de paragraphe.
+    reflow : auto | always | never. La marque est retirée du PDF une fois appliquée.
     """
+    if reflow not in ("auto", "always", "never"):
+        raise PdfError("reflow : auto, always ou never.")
     pg = doc[page]
     a = _find_annot(pg, xref)
     parsed = _parse_subject(a.info.get("subject", "")) if a else None
@@ -1052,31 +1478,104 @@ def apply_review_mark(doc, page: int, xref: int) -> dict:
     kind = parsed[0]
     if kind == "comment":
         set_review_status(doc, page, xref, "done")
-        return {"applied": False, "note": "Commentaire marqué comme traité."}
+        return {"applied": False, "note": "Commentaire : rien à modifier dans le texte, marqué comme traité."}
+    pt = textedit.PageText(pg)
+    content = a.info.get("content", "")
     if kind == "insert":
-        raise PdfError("Une insertion ne peut pas être appliquée automatiquement : ajoute le texte "
-                       "(add_text / add_permanent_text) puis marque-la comme traitée.")
-    words = _mark_words(pg, a)
-    if not words:
+        if not content.strip():
+            raise PdfError("Cette insertion n'a pas de texte.")
+        c = fitz.Point((a.rect.x0 + a.rect.x1) / 2, (a.rect.y0 + a.rect.y1) / 2)
+        idx = pt.insertion_index(c)
+        if idx < 0:
+            raise PdfError("Aucun texte autour de la marque d'insertion.")
+        new = textedit.insertion_text(pt, idx, content)
+        pg.delete_annot(a)
+        pt = textedit.PageText(pg)
+        res = textedit.edit(doc, page, idx, idx, new, reflow=reflow, pt=pt)
+        return {"applied": True, **res}
+    idx = _mark_chars(pt, a)
+    if not idx:
         raise PdfError("Le texte visé par cette marque est introuvable.")
-    replacement = a.info.get("content", "") if kind == "replace" else ""
-    size, rgb, origin = _span_style(pg, words[0])
-    rects = [fitz.Rect(w[:4]) for w in words]
+    replacement = content if kind == "replace" else ""
+    start, end = idx[0], idx[-1] + 1
+    if kind == "delete":
+        # on emporte un espace pour ne pas laisser « mot  mot »
+        C = pt.chars
+        if end < len(C) and C[end].c == " " and C[end].line == C[end - 1].line and start > 0 \
+                and C[start - 1].c == " ":
+            end += 1
+        # « euros, charges comprises. » -> « euros. » (pas de virgule orpheline avant la ponctuation)
+        j = end
+        while j < len(C) and C[j].c == " ":
+            j += 1
+        k = start - 1
+        while k >= 0 and C[k].c == " ":
+            k -= 1
+        if j < len(C) and C[j].c in ".,;:!?)" and k >= 0 and C[k].c in ",;:":
+            start, end = k, j
     pg.delete_annot(a)
-    if _redaction_shifts_text(doc, page, rects):
-        method = "masquage"
-        for r in _line_rects(words):
-            bg = _background_color(pg, r)
-            pg.draw_rect(fitz.Rect(r.x0 - 0.5, r.y0, r.x1 + 0.5, r.y1), color=None, fill=bg, overlay=True)
-    else:
-        method = "suppression"
-        for r in rects:
-            pg.add_redact_annot(r, fill=False, cross_out=False)
-        pg.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
-    removed = words_text(words)
-    if replacement:
-        # la sélection se fait par mots entiers : on conserve la ponctuation finale d'origine
-        if removed and removed[-1] in ".,;:!?" and replacement[-1:] not in ".,;:!?":
-            replacement += removed[-1]
-        pg.insert_text(origin, replacement, fontsize=size, fontname="helv", color=rgb)
-    return {"applied": True, "method": method, "removed": removed, "inserted": replacement}
+    pt = textedit.PageText(pg)
+    res = textedit.edit(doc, page, start, end, replacement, reflow=reflow, pt=pt)
+    return {"applied": True, **res}
+
+
+def review_order(doc, page: int) -> dict[int, int]:
+    """id de marque -> index du premier caractère visé (ordre de lecture)."""
+    pg = doc[page]
+    pt = textedit.PageText(pg)
+    out = {}
+    for a in pg.annots() or []:
+        parsed = _parse_subject(a.info.get("subject", ""))
+        if not parsed:
+            continue
+        if parsed[0] == "insert":
+            c = fitz.Point((a.rect.x0 + a.rect.x1) / 2, (a.rect.y0 + a.rect.y1) / 2)
+            out[a.xref] = pt.insertion_index(c)
+        else:
+            idx = _mark_chars(pt, a)
+            out[a.xref] = idx[0] if idx else -1
+    return out
+
+
+def replace_text(doc, pages: Iterable[int], find: str, replace: str, occurrence: int | None = None,
+                 reflow: str = "auto") -> list[dict]:
+    """Rechercher / remplacer dans le texte du document (style d'origine conservé).
+    occurrence : None = toutes, sinon la n-ième occurrence dans les pages indiquées."""
+    out: list[dict] = []
+    count = 0
+    contains = textedit.PageText.norm_query(find) in textedit.PageText.norm_query(replace)
+    for p in pages:
+        pg = doc[p]
+        if occurrence is not None:
+            hits = textedit.PageText(pg).find(find)
+            if count + len(hits) >= occurrence:
+                m = hits[occurrence - count - 1]
+                pt = textedit.PageText(pg)
+                return [{"page": p + 1, **textedit.edit(doc, p, m[0], m[-1] + 1, replace, reflow=reflow, pt=pt)}]
+            count += len(hits)
+            continue
+        skip = 0
+        for _ in range(1000):
+            pt = textedit.PageText(pg)
+            hits = pt.find(find)
+            if len(hits) <= skip:
+                break
+            m = hits[skip]
+            out.append({"page": p + 1, **textedit.edit(doc, p, m[0], m[-1] + 1, replace, reflow=reflow, pt=pt)})
+            if contains:
+                skip += 1
+    return out
+
+
+def clear_review(doc, pages: Iterable[int], status: str = "done") -> int:
+    """Retire les marques de correction (status : done, rejected, open ou all)."""
+    n = 0
+    for p in pages:
+        pg = doc[p]
+        for a in list(pg.annots() or []):
+            parsed = _parse_subject(a.info.get("subject", ""))
+            if parsed and (status == "all" or parsed[1] == status or
+                           (status == "closed" and parsed[1] in ("done", "rejected"))):
+                pg.delete_annot(a)
+                n += 1
+    return n

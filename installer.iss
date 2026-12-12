@@ -40,7 +40,8 @@ Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Créer un raccourci sur le Bureau"; GroupDescription: "Raccourcis :"
-Name: "pdfassoc"; Description: "Ajouter PDUtil au menu « Ouvrir avec » des fichiers PDF"; GroupDescription: "Intégration :"
+Name: "pdfassoc"; Description: "Associer les fichiers PDF à PDUtil (lecteur rapide au double-clic + « Modifier avec PDUtil » au clic droit)"; GroupDescription: "Intégration :"
+Name: "pdfdefault"; Description: "Choisir PDUtil comme lecteur PDF par défaut (Windows demandera de confirmer)"; GroupDescription: "Intégration :"; Flags: unchecked
 
 [InstallDelete]
 ; évite de garder d'anciennes bibliothèques lors d'une mise à jour
@@ -54,13 +55,30 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Tasks: desktopicon
 
 [Registry]
-Root: HKA; Subkey: "Software\Classes\PDUtil.pdf"; ValueType: string; ValueData: "Document PDF (PDUtil)"; Flags: uninsdeletekey; Tasks: pdfassoc
+; type de fichier PDUtil : double-clic = lecteur rapide, verbe « Modifier » = éditeur complet
+Root: HKA; Subkey: "Software\Classes\PDUtil.pdf"; ValueType: string; ValueData: "Document PDF"; Flags: uninsdeletekey; Tasks: pdfassoc
 Root: HKA; Subkey: "Software\Classes\PDUtil.pdf\DefaultIcon"; ValueType: string; ValueData: "{app}\{#MyAppExe},0"; Tasks: pdfassoc
-Root: HKA; Subkey: "Software\Classes\PDUtil.pdf\shell\open\command"; ValueType: string; ValueData: """{app}\{#MyAppExe}"" ""%1"""; Tasks: pdfassoc
+Root: HKA; Subkey: "Software\Classes\PDUtil.pdf\shell"; ValueType: string; ValueData: "open"; Tasks: pdfassoc
+Root: HKA; Subkey: "Software\Classes\PDUtil.pdf\shell\open"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "PDUtil"; Tasks: pdfassoc
+Root: HKA; Subkey: "Software\Classes\PDUtil.pdf\shell\open\command"; ValueType: string; ValueData: """{app}\{#MyAppExe}"" --view ""%1"""; Tasks: pdfassoc
+Root: HKA; Subkey: "Software\Classes\PDUtil.pdf\shell\edit"; ValueType: string; ValueData: "Modifier avec PDUtil"; Tasks: pdfassoc
+Root: HKA; Subkey: "Software\Classes\PDUtil.pdf\shell\edit\command"; ValueType: string; ValueData: """{app}\{#MyAppExe}"" --edit ""%1"""; Tasks: pdfassoc
 Root: HKA; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: string; ValueName: "PDUtil.pdf"; ValueData: ""; Flags: uninsdeletevalue; Tasks: pdfassoc
-Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExe}\SupportedTypes"; ValueType: string; ValueName: ".pdf"; ValueData: ""; Flags: uninsdeletekey; Tasks: pdfassoc
+; « Modifier avec PDUtil » au clic droit de tous les PDF, même si un autre lecteur est par défaut
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDUtil.edit"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Modifier avec PDUtil"; Flags: uninsdeletekey; Tasks: pdfassoc
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDUtil.edit"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe},0"; Tasks: pdfassoc
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\PDUtil.edit\command"; ValueType: string; ValueData: """{app}\{#MyAppExe}"" --edit ""%1"""; Tasks: pdfassoc
+; « Ouvrir avec » et Paramètres > Applications par défaut
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExe}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "PDUtil"; Flags: uninsdeletekey; Tasks: pdfassoc
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExe}\SupportedTypes"; ValueType: string; ValueName: ".pdf"; ValueData: ""; Tasks: pdfassoc
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExe}\shell\open\command"; ValueType: string; ValueData: """{app}\{#MyAppExe}"" --view ""%1"""; Tasks: pdfassoc
+Root: HKA; Subkey: "Software\PDUtil\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "PDUtil"; Flags: uninsdeletekey; Tasks: pdfassoc
+Root: HKA; Subkey: "Software\PDUtil\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Lire, annoter et modifier des PDF"; Tasks: pdfassoc
+Root: HKA; Subkey: "Software\PDUtil\Capabilities\FileAssociations"; ValueType: string; ValueName: ".pdf"; ValueData: "PDUtil.pdf"; Tasks: pdfassoc
+Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "PDUtil"; ValueData: "Software\PDUtil\Capabilities"; Flags: uninsdeletevalue; Tasks: pdfassoc
 
 [Run]
+Filename: "{app}\{#MyAppExe}"; Parameters: "--set-default"; Flags: nowait runasoriginaluser skipifsilent; Tasks: pdfdefault
 Filename: "{app}\{#MyAppExe}"; Description: "Lancer PDUtil"; Flags: nowait postinstall skipifsilent runasoriginaluser
 ; après une mise à jour automatique (installateur lancé avec /update=1) on relance l'appli
 Filename: "{app}\{#MyAppExe}"; Flags: nowait runasoriginaluser; Check: IsAutoUpdate

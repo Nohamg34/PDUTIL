@@ -4,10 +4,6 @@ from __future__ import annotations
 import os
 import sys
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QApplication, QMessageBox
-
 from .. import APP_NAME, bridge
 
 STYLE = """
@@ -24,14 +20,14 @@ QToolBar#props { background: #fafafb; border: none; border-bottom: 1px solid #e5
 QLabel#toolTitle { font-weight: 700; color: #4f46e5; padding-right: 8px; }
 QToolBar#rail { background: #ffffff; border: none; border-right: 1px solid #e5e7eb; padding: 6px 4px; spacing: 1px; }
 QToolBar::separator { background: #e5e7eb; width: 1px; height: 1px; margin: 6px 6px; }
-QToolBar#rail::separator { height: 1px; margin: 4px 4px; }
+QToolBar#rail::separator { height: 1px; margin: 3px 4px; }
 
 QToolButton { border: 1px solid transparent; border-radius: 8px; padding: 5px 7px; background: transparent; }
 QToolButton:hover { background: #eef2ff; border-color: #e0e7ff; }
 QToolButton:pressed { background: #e0e7ff; }
 QToolButton:checked { background: #e0e7ff; border-color: #c7d2fe; }
 QToolButton:disabled { color: #9ca3af; }
-QToolBar#rail QToolButton { padding: 4px; border-radius: 8px; }
+QToolBar#rail QToolButton { padding: 3px; border-radius: 8px; }
 QToolBar#rail QToolButton:checked { background: #e0e7ff; border: 1px solid #818cf8; }
 QToolButton#chip { background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 13px; padding: 4px 12px;
                    color: #166534; font-weight: 600; }
@@ -111,21 +107,29 @@ QTableWidget { border: 1px solid #e5e7eb; border-radius: 8px; gridline-color: #f
 """
 
 
-def main() -> int:
-    file_arg = next((a for a in sys.argv[1:] if not a.startswith("-") and os.path.exists(a)), None)
+def _parse(argv: list[str]) -> tuple[str, str | None, int]:
+    """(mode, fichier, page). mode : view (lecteur rapide), edit (éditeur) ou app (éditeur sans fichier)."""
+    mode = "view" if "--view" in argv else "edit" if "--edit" in argv else None
+    page = 0
+    for a in argv:
+        if a.startswith("--page="):
+            try:
+                page = max(0, int(a.split("=", 1)[1]) - 1)
+            except ValueError:
+                pass
+    file_arg = next((a for a in argv if not a.startswith("-") and os.path.exists(a)), None)
     file_arg = os.path.abspath(file_arg) if file_arg else None
+    if mode is None:
+        mode = "edit" if file_arg else "app"
+    if mode == "view" and not (file_arg and file_arg.lower().endswith(".pdf")):
+        mode = "edit" if file_arg else "app"
+    return mode, file_arg, page
 
-    # Instance unique : si PDUtil tourne déjà, on lui confie le fichier.
-    if bridge.is_running():
-        try:
-            if file_arg:
-                bridge.call("open_interactive", {"path": file_arg}, timeout=3600)
-            else:
-                bridge.call("show", timeout=10)
-            return 0
-        except bridge.BridgeError:
-            pass
 
+def _setup_app(style: bool = True):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QPalette
+    from PySide6.QtWidgets import QApplication
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
@@ -138,21 +142,64 @@ def main() -> int:
     pal.setColor(QPalette.ToolTipBase, QColor("#111827"))
     pal.setColor(QPalette.ToolTipText, QColor("#f9fafb"))
     app.setPalette(pal)
-    app.setStyleSheet(STYLE)
+    if style:  # la feuille de style de l'éditeur coûte ~0,4 s au 1er affichage : le lecteur s'en passe
+        app.setStyleSheet(STYLE)
+    return app
 
-    from .icons import icon
-    from .main_window import MainWindow
-    app.setWindowIcon(icon("app"))
 
-    try:
-        w = MainWindow()
-    except Exception as e:  # noqa: BLE001
-        QMessageBox.critical(None, APP_NAME, f"Erreur au démarrage : {e}")
-        return 1
-    w.show()
-    if file_arg:
-        w.open_path(file_arg, ask=False)
+def main() -> int:
+    if "--set-default" in sys.argv:  # lancé par l'installateur : fenêtre Windows de choix du lecteur PDF
+        from .. import winassoc
+        if not winassoc.is_default():
+            winassoc.ask_default()
+        return 0
+    mode, file_arg, page = _parse(sys.argv[1:])
+
+    # Instance unique : si PDUtil tourne déjà, on lui confie le fichier (sans charger Qt : quasi instantané).
+    if bridge.is_running():
+        try:
+            if mode == "view":
+                bridge.call("view", {"path": file_arg, "page": page}, timeout=30)
+            elif mode == "edit":
+                bridge.call("edit", {"path": file_arg, "page": page}, timeout=3600)
+            else:
+                bridge.call("show", timeout=10)
+            return 0
+        except bridge.BridgeError:
+            pass
+
+    app = _setup_app(style=mode != "view")
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QMessageBox
+    from .controller import AppController
+    ctrl = AppController()
+    if mode == "view":
+        # lecteur d'abord (affiché au plus vite), le reste ensuite
+        ctrl.open_reader(file_arg, page)
+        QTimer.singleShot(0, ctrl.start_bridge)
+        if not ctrl.readers:
+            return 0
+    else:
+        ctrl.start_bridge()
+        from .icons import icon
+        app.setWindowIcon(icon("app"))
+        try:
+            w = ctrl.ensure_main()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.critical(None, APP_NAME, f"Erreur au démarrage : {e}")
+            return 1
+        if file_arg:
+            w.open_path(file_arg, ask=False)
+            if page:
+                w.view.goto(page)
+    if mode == "view":
+        QTimer.singleShot(300, lambda: _late_icon(app))
     return app.exec()
+
+
+def _late_icon(app):
+    from .icons import icon
+    app.setWindowIcon(icon("app"))
 
 
 if __name__ == "__main__":

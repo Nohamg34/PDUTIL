@@ -10,9 +10,8 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
-                               QHeaderView, QLabel, QMessageBox, QPlainTextEdit, QPushButton, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout)
+from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QMessageBox,
+                               QPlainTextEdit, QPushButton, QVBoxLayout)
 
 from .. import __version__, core, paths
 
@@ -20,109 +19,6 @@ PDF_FILTER = "PDF et images (*.pdf *.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *
 
 
 # =========================================================================== fusion
-class MergeDialog(QDialog):
-    """Choix et ordre des fichiers à fusionner, avec sélection de pages par fichier."""
-
-    def __init__(self, parent=None, initial: list[str] | None = None):
-        super().__init__(parent)
-        self.setWindowTitle("Fusionner des PDF")
-        self.resize(720, 440)
-        lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("Ajoute les fichiers (PDF ou images), ordonne-les, et indique si besoin les pages "
-                             "à garder (ex. 1-3,5 ; vide = toutes)."))
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["Fichier", "Pages", "Nb pages"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setAcceptDrops(True)
-        lay.addWidget(self.table)
-        btns = QHBoxLayout()
-        for label, fn in (("Ajouter…", self.add), ("Retirer", self.remove), ("Monter", lambda: self.move(-1)),
-                          ("Descendre", lambda: self.move(1))):
-            b = QPushButton(label)
-            b.clicked.connect(fn)
-            btns.addWidget(b)
-        btns.addStretch()
-        lay.addLayout(btns)
-        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        bb.button(QDialogButtonBox.Ok).setText("Fusionner…")
-        bb.button(QDialogButtonBox.Cancel).setText("Annuler")
-        bb.accepted.connect(self._accept)
-        bb.rejected.connect(self.reject)
-        lay.addWidget(bb)
-        self.output: str | None = None
-        self.setAcceptDrops(True)
-        for p in initial or []:
-            self._append(p)
-
-    def dragEnterEvent(self, e):  # noqa: N802
-        if e.mimeData().hasUrls():
-            e.acceptProposedAction()
-
-    def dropEvent(self, e):  # noqa: N802
-        for u in e.mimeData().urls():
-            if u.isLocalFile():
-                self._append(u.toLocalFile())
-
-    def _append(self, path: str):
-        try:
-            doc = core.open_doc(path)
-            n = doc.page_count
-            doc.close()
-        except core.PdfError as e:
-            QMessageBox.warning(self, "PDUtil", str(e))
-            return
-        r = self.table.rowCount()
-        self.table.insertRow(r)
-        it = QTableWidgetItem(path)
-        it.setFlags(it.flags() & ~Qt.ItemIsEditable)
-        self.table.setItem(r, 0, it)
-        self.table.setItem(r, 1, QTableWidgetItem(""))
-        nit = QTableWidgetItem(str(n))
-        nit.setFlags(nit.flags() & ~Qt.ItemIsEditable)
-        self.table.setItem(r, 2, nit)
-
-    def add(self):
-        files, _ = QFileDialog.getOpenFileNames(self, "Ajouter des fichiers", "", PDF_FILTER)
-        for f in files:
-            self._append(f)
-
-    def remove(self):
-        for r in sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True):
-            self.table.removeRow(r)
-
-    def move(self, d: int):
-        r = self.table.currentRow()
-        t = r + d
-        if r < 0 or not 0 <= t < self.table.rowCount():
-            return
-        for c in range(3):
-            a, b = self.table.takeItem(r, c), self.table.takeItem(t, c)
-            self.table.setItem(r, c, b)
-            self.table.setItem(t, c, a)
-        self.table.selectRow(t)
-
-    def inputs(self) -> list[dict]:
-        out = []
-        for r in range(self.table.rowCount()):
-            pages = (self.table.item(r, 1).text() or "").strip()
-            out.append({"path": self.table.item(r, 0).text(), "pages": pages or None})
-        return out
-
-    def _accept(self):
-        if self.table.rowCount() < 1:
-            QMessageBox.information(self, "PDUtil", "Ajoute au moins un fichier.")
-            return
-        first = Path(self.table.item(0, 0).text())
-        out, _ = QFileDialog.getSaveFileName(self, "Enregistrer le PDF fusionné",
-                                             str(first.with_name(first.stem + "_fusion.pdf")), "PDF (*.pdf)")
-        if not out:
-            return
-        self.output = out
-        self.accept()
-
-
 # =========================================================================== MCP
 def claude_desktop_configs(extra: str | None = None) -> list[Path]:
     """Tous les fichiers de config Claude Desktop connus (installations standard, Store et « Claude-Data »)."""

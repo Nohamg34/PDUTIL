@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QListWidg
                                QPushButton, QVBoxLayout, QWidget)
 
 from .. import core
+from ..ops import run_op
 from .model import DocModel
 
 KIND_COLORS = {"delete": "#ef4444", "replace": "#f59e0b", "insert": "#2563eb", "comment": "#8b5cf6"}
@@ -57,7 +58,7 @@ class MarkCard(QFrame):
             row.addWidget(b)
 
         if m["status"] == "open":
-            if k in ("delete", "replace"):
+            if k in ("delete", "replace", "insert"):
                 btn("Appliquer", "Supprimer / remplacer réellement le texte dans le PDF", lambda: panel.apply(m),
                     "primary")
             btn("Traité", "Marquer comme traité", lambda: panel.set_status(m, "done"))
@@ -101,7 +102,7 @@ class ReviewPanel(QWidget):
         self.list.itemClicked.connect(self._clicked)
         lay.addWidget(self.list, 1)
         row = QHBoxLayout()
-        self.apply_all = QPushButton("Appliquer toutes les suppressions / remplacements")
+        self.apply_all = QPushButton("Appliquer toutes les corrections")
         self.apply_all.setProperty("kind", "primary")
         self.apply_all.clicked.connect(self.apply_everything)
         row.addWidget(self.apply_all)
@@ -122,7 +123,7 @@ class ReviewPanel(QWidget):
         marks = core.review_marks(self.model.doc, None, self._status_filter())
         n_open = len(core.review_marks(self.model.doc, None, "open"))
         self.count.setText(f"{n_open} correction(s) à faire")
-        self.apply_all.setEnabled(any(m["kind"] in ("delete", "replace") and m["status"] == "open" for m in marks))
+        self.apply_all.setEnabled(any(m["kind"] in ("delete", "replace", "insert") and m["status"] == "open" for m in marks))
         if not marks:
             it = QListWidgetItem("Aucune correction.\nUtilise les outils de correction de la barre de gauche.")
             it.setFlags(Qt.NoItemFlags)
@@ -151,13 +152,26 @@ class ReviewPanel(QWidget):
 
     def _run(self, fn, desc, page):
         try:
-            self.model.apply(fn, [page], desc)
+            return self.model.apply(fn, [page], desc)
         except core.PdfError as e:
             QMessageBox.warning(self, "PDUtil", str(e))
+        return None
+
+    def _report(self, results):
+        warns = []
+        for r in results or []:
+            if r.get("error"):
+                warns.append("• " + r["error"])
+            for w in r.get("warnings", []):
+                warns.append("• " + w)
+        if warns:
+            QMessageBox.information(self, "PDUtil", "Corrections appliquées, à vérifier :\n\n" + "\n".join(warns[:12]))
 
     def apply(self, m):
         p = m["page"] - 1
-        self._run(lambda d: core.apply_review_mark(d, p, m["id"]), f"correction appliquée (page {m['page']})", p)
+        res = self._run(lambda d: core.apply_review_mark(d, p, m["id"]), f"correction appliquée (page {m['page']})", p)
+        if res:
+            self._report([res])
 
     def set_status(self, m, status):
         p = m["page"] - 1
@@ -169,18 +183,17 @@ class ReviewPanel(QWidget):
         self._run(lambda d: core.delete_annotation(d, p, m["id"]), f"correction supprimée (page {m['page']})", p)
 
     def apply_everything(self):
-        marks = [m for m in core.review_marks(self.model.doc, None, "open") if m["kind"] in ("delete", "replace")]
+        marks = [m for m in core.review_marks(self.model.doc, None, "open")
+                 if m["kind"] in ("delete", "replace", "insert")]
         if not marks:
             return
         if QMessageBox.question(self, "PDUtil", f"Appliquer {len(marks)} correction(s) ? Le texte barré sera "
                                 "réellement supprimé du PDF (Ctrl+Z possible).") != QMessageBox.Yes:
             return
 
-        def do(doc):
-            for m in marks:
-                core.apply_review_mark(doc, m["page"] - 1, m["id"])
-
         try:
-            self.model.apply(do, None, f"{len(marks)} correction(s) appliquée(s)")
+            res = self.model.apply(lambda doc: run_op(doc, "apply_review", {}), None,
+                                   f"{len(marks)} correction(s) appliquée(s)")
+            self._report(res.get("results"))
         except core.PdfError as e:
             QMessageBox.warning(self, "PDUtil", str(e))

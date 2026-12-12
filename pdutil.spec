@@ -2,7 +2,15 @@
 # Construit deux exécutables qui partagent le même dossier :
 #   PDUtil.exe      -> l'application (fenêtrée)
 #   pdutil-mcp.exe  -> le serveur MCP (console, transport stdio)
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_submodules
+
+# OCR Windows (winrt) : importé à la demande, il faut l'embarquer explicitement
+WINRT_DATAS, WINRT_BINS, WINRT_HIDDEN = [], [], []
+for _pkg in ("winrt",):
+    _d, _b, _h = collect_all(_pkg)
+    WINRT_DATAS += _d
+    WINRT_BINS += _b
+    WINRT_HIDDEN += _h
 
 ICON = "assets/pdutil.ico"
 QT_EXCLUDES = [
@@ -31,16 +39,18 @@ def prune(toc):
 gui = Analysis(
     ["run_gui.py"],
     pathex=["."],
-    datas=[("assets/pdutil.ico", "assets")],
-    hiddenimports=[],
+    datas=[("assets/pdutil.ico", "assets")] + WINRT_DATAS,
+    binaries=WINRT_BINS,
+    hiddenimports=WINRT_HIDDEN,
     excludes=QT_EXCLUDES + COMMON_EXCLUDES + ["mcp", "uvicorn", "starlette", "cryptography", "pydantic"],
 )
 mcp = Analysis(
     ["run_mcp.py"],
     pathex=["."],
-    datas=[],
+    datas=WINRT_DATAS,
+    binaries=WINRT_BINS,
     hiddenimports=collect_submodules("mcp.server") + collect_submodules("mcp.shared")
-    + collect_submodules("mcp.types"),
+    + collect_submodules("mcp.types") + WINRT_HIDDEN,
     excludes=["tkinter", "PySide6"] + COMMON_EXCLUDES,
 )
 

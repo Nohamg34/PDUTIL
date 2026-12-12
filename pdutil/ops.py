@@ -171,9 +171,11 @@ def insert_image_page(doc, image: str, at=None, page_size="a4", margin: float = 
 
 @op()
 def insert_image(doc, page, image: str, rect=None, relative: bool = False, keep_proportion: bool = True,
-                 behind: bool = False):
+                 behind: bool = False, movable: bool = False):
     p = _page(doc, page)
-    r = core.insert_image(doc, p, image, _rect(doc, p, rect, relative), keep_proportion, behind)
+    r = core.insert_image(doc, p, image, _rect(doc, p, rect, relative), keep_proportion, behind, movable)
+    if isinstance(r, tuple):
+        return {"page": p + 1, "rect": r[0], "id": r[1]}
     return {"page": p + 1, "rect": r}
 
 
@@ -257,11 +259,14 @@ def add_note(doc, page, x, y, text: str, icon="Comment", color="yellow", relativ
 
 @op()
 def add_permanent_text(doc, page, x, y, text: str, fontsize: float = 12, color="black", font="helv",
-                       relative: bool = False):
+                       bold: bool = False, italic: bool = False, align="left", width=None, relative: bool = False):
     p = _page(doc, page)
     x, y = _scale(doc, p, relative, x, y)
-    core.add_stamp_text(doc, p, x, y, text, float(fontsize), color, font)
-    return {"page": p + 1}
+    if relative and width is not None:
+        width = float(width) * doc[p].rect.width
+    res = core.add_stamp_text(doc, p, x, y, text, float(fontsize), color, font, bold=bool(bold),
+                              italic=bool(italic), align=align, width=float(width) if width else None)
+    return {"page": p + 1, **res}
 
 
 @op()
@@ -276,6 +281,35 @@ def move_annotation(doc, page, id: int, dx: float, dy: float):  # noqa: A002
     p = _page(doc, page)
     new_id = core.move_annotation(doc, p, int(id), float(dx), float(dy))
     return {"page": p + 1, "id": new_id}
+
+
+@op()
+def resize_annotation(doc, page, id: int, rect, relative: bool = False):  # noqa: A002
+    p = _page(doc, page)
+    return {"page": p + 1, "id": core.resize_annotation(doc, p, int(id), _rect(doc, p, rect, relative))}
+
+
+@op()
+def set_line_points(doc, page, id: int, x1, y1, x2, y2, relative: bool = False):  # noqa: A002
+    p = _page(doc, page)
+    c = _scale(doc, p, relative, x1, y1, x2, y2)
+    return {"page": p + 1, "id": core.set_line_points(doc, p, int(id), *c)}
+
+
+@op()
+def set_annotation_style(doc, page, id: int, color=core._UNSET, fill=core._UNSET, width=None,  # noqa: A002
+                         opacity=None):
+    p = _page(doc, page)
+    return {"page": p + 1, "id": core.set_annotation_style(doc, p, int(id), color, fill, width, opacity)}
+
+
+@op()
+def duplicate_annotation(doc, page, id: int, to_page=None, dx=None, dy=None):  # noqa: A002
+    p = _page(doc, page)
+    tp = _page(doc, to_page) if to_page is not None else None
+    return {"page": (tp if tp is not None else p) + 1,
+            "id": core.duplicate_annotation(doc, p, int(id), tp, None if dx is None else float(dx),
+                                            None if dy is None else float(dy))}
 
 
 @op()
@@ -335,15 +369,191 @@ def set_review_status(doc, page, id: int, status: str = "done"):  # noqa: A002
 
 
 @op()
-def apply_review(doc, page=None, id=None, pages=None):  # noqa: A002
-    """Applique une marque (page + id) ou toutes les suppressions/remplacements à faire."""
+def apply_review(doc, page=None, id=None, pages=None, reflow="auto"):  # noqa: A002
+    """Applique une marque (page + id) ou toutes les suppressions / remplacements / insertions à faire."""
     if id is not None:
         p = _page(doc, page)
-        return {"results": [{"page": p + 1, "id": int(id), **core.apply_review_mark(doc, p, int(id))}]}
+        return {"results": [{"page": p + 1, "id": int(id), **core.apply_review_mark(doc, p, int(id), reflow)}]}
     sel = parse_pages(pages if pages is not None else page, doc.page_count, allow_duplicates=False)
     results = []
-    for m in core.review_marks(doc, sel, "open"):
-        if m["kind"] in ("delete", "replace"):
-            results.append({"page": m["page"], "id": m["id"],
-                            **core.apply_review_mark(doc, m["page"] - 1, m["id"])})
+    for p in sel:
+        # du bas vers le haut : une recomposition ne déplace pas les marques encore à appliquer
+        marks = [m for m in core.review_marks(doc, [p], "open") if m["kind"] in ("delete", "replace", "insert")]
+        # de la fin vers le début du texte : une recomposition ne déplace que ce qui suit
+        order = core.review_order(doc, p)
+        marks.sort(key=lambda m: -order.get(m["id"], -1))
+        for m in marks:
+            try:
+                results.append({"page": p + 1, "id": m["id"], **core.apply_review_mark(doc, p, m["id"], reflow)})
+            except core.PdfError as e:
+                results.append({"page": p + 1, "id": m["id"], "applied": False, "error": str(e)})
     return {"results": results}
+
+
+@op()
+def replace_text(doc, find: str, replace: str, pages=None, occurrence=None, reflow="auto"):
+    sel = parse_pages(pages, doc.page_count, allow_duplicates=False)
+    res = core.replace_text(doc, sel, find, replace, int(occurrence) if occurrence else None, reflow)
+    if not res:
+        raise core.PdfError(f"Texte « {find} » introuvable.")
+    return {"replaced": len(res), "results": res}
+
+
+@op()
+def clear_review(doc, pages=None, status="done"):
+    sel = parse_pages(pages, doc.page_count, allow_duplicates=False)
+    return {"removed": core.clear_review(doc, sel, status)}
+
+
+# =========================================================================== 2.0 : fonctions avancées
+from . import advanced  # noqa: E402
+
+
+def _pages(doc, pages):
+    return parse_pages(pages, doc.page_count, allow_duplicates=False)
+
+
+@op(modifies=False)
+def protect(doc, output: str, password: str, owner_password=None, allow_print: bool = True,
+            allow_copy: bool = True, allow_edit: bool = False):
+    return advanced.protect(doc, output, password, owner_password, bool(allow_print), bool(allow_copy),
+                            bool(allow_edit))
+
+
+@op(modifies=False)
+def compress(doc, output: str, image_dpi: int = 150, image_quality: int = 75, grayscale: bool = False,
+             remove_metadata: bool = False):
+    return advanced.compress(doc, output, int(image_dpi), int(image_quality), bool(grayscale),
+                             bool(remove_metadata))
+
+
+@op()
+def add_header_footer(doc, text: str, position: str = "bottom-center", pages=None, fontsize: float = 9,
+                      color="#444444", margin: float = 24, font: str = "helv", bold: bool = False,
+                      italic: bool = False, start_number: int = 1, skip_first: bool = False, filename=None):
+    n = advanced.add_page_text(doc, _pages(doc, pages), text, position, float(fontsize), color, float(margin),
+                               font, bool(bold), bool(italic), int(start_number), filename, bool(skip_first))
+    return {"pages": n}
+
+
+@op()
+def add_page_numbers(doc, pages=None, format: str = "{n} / {total}", position: str = "bottom-center",  # noqa: A002
+                     fontsize: float = 9, color="#444444", margin: float = 24, start_number: int = 1,
+                     skip_first: bool = False, font: str = "helv", bold: bool = False):
+    n = advanced.add_page_text(doc, _pages(doc, pages), format, position, float(fontsize), color, float(margin),
+                               font, bool(bold), False, int(start_number), None, bool(skip_first))
+    return {"pages": n}
+
+
+@op()
+def add_watermark(doc, text=None, image=None, pages=None, fontsize=None, color="#9e9e9e", opacity: float = 0.25,
+                  angle: float = 45, behind: bool = False, scale: float = 0.6):
+    n = advanced.add_watermark(doc, _pages(doc, pages), text, image, float(fontsize) if fontsize else None, color,
+                               float(opacity), float(angle), True, float(scale), bool(behind))
+    return {"pages": n}
+
+
+@op(modifies=False)
+def get_form_fields(doc, pages=None):
+    return advanced.form_fields(doc, _pages(doc, pages))
+
+
+@op()
+def fill_form(doc, values: dict, flatten: bool = False):
+    return advanced.fill_form(doc, dict(values), bool(flatten))
+
+
+@op()
+def add_signature(doc, page, x=None, y=None, width: float = 180, height: float = 70, rect=None, image=None,
+                  name=None, date: bool = True, date_text=None, label=None, color="#1a237e",
+                  remove_background: bool = True, relative: bool = False):
+    p = _page(doc, page)
+    if rect is not None:
+        r = _rect(doc, p, rect, relative)
+    else:
+        if x is None or y is None:
+            raise PdfError("Indique x, y (coin haut-gauche) ou rect.")
+        x, y = _scale(doc, p, relative, x, y)
+        if relative:
+            width = float(width) * doc[p].rect.width
+            height = float(height) * doc[p].rect.height
+        r = [x, y, x + float(width), y + float(height)]
+    return advanced.add_signature(doc, p, r, image, name, bool(date), date_text, color, label,
+                                  bool(remove_background))
+
+
+@op()
+def mark_redaction(doc, page, rect=None, text=None, relative: bool = False):
+    p = _page(doc, page)
+    return {"marked": advanced.mark_redaction(doc, p, _rect(doc, p, rect, relative), text)}
+
+
+@op()
+def apply_redactions(doc, pages=None, images: bool = True, graphics: bool = True, scrub_metadata: bool = False):
+    return advanced.apply_redactions(doc, _pages(doc, pages), bool(images), bool(graphics), bool(scrub_metadata))
+
+
+@op()
+def redact(doc, text=None, pages=None, rects=None, images: bool = True, graphics: bool = True,
+           scrub_metadata: bool = False):
+    rr = []
+    for r in rects or []:
+        rr.append({"page": _page(doc, r.get("page", 1)), "rect": r["rect"]})
+    return advanced.redact(doc, _pages(doc, pages), text, rr, images=bool(images), graphics=bool(graphics),
+                           scrub_metadata=bool(scrub_metadata))
+
+
+@op()
+def crop_pages(doc, pages=None, rect=None, margins=None, relative: bool = False):
+    sel = _pages(doc, pages)
+    if rect is not None and relative:
+        rect = _scale(doc, sel[0], True, *rect)
+    return {"pages": advanced.crop_pages(doc, sel, rect, margins)}
+
+
+@op()
+def resize_pages(doc, pages=None, size="a4", orientation: str = "auto"):
+    return {"pages": advanced.resize_pages(doc, _pages(doc, pages), size, orientation)}
+
+
+@op(modifies=False)
+def get_bookmarks(doc):
+    return advanced.get_toc(doc)
+
+
+@op()
+def set_bookmarks(doc, entries: list):
+    return {"count": advanced.set_toc(doc, entries)}
+
+
+@op()
+def add_bookmark(doc, title: str, page, level: int = 1):
+    return {"count": advanced.add_bookmark(doc, title, _page(doc, page) + 1, int(level))}
+
+
+@op()
+def delete_bookmark(doc, index: int):
+    return {"count": advanced.delete_bookmark(doc, int(index))}
+
+
+@op(modifies=False)
+def list_links(doc, pages=None):
+    return advanced.list_links(doc, _pages(doc, pages))
+
+
+@op()
+def add_link(doc, page, rect, url=None, to_page=None, border: bool = False, relative: bool = False):
+    p = _page(doc, page)
+    tp = _page(doc, to_page) if to_page is not None else None
+    return {"page": p + 1, "index": advanced.add_link(doc, p, _rect(doc, p, rect, relative), url, tp, bool(border))}
+
+
+@op()
+def delete_link(doc, page, index: int):
+    advanced.delete_link(doc, _page(doc, page), int(index))
+    return {"ok": True}
+
+
+@op()
+def ocr(doc, pages=None, language: str = "fr-FR", dpi: int = 300, force: bool = False):
+    return advanced.ocr_pages(doc, _pages(doc, pages), language, int(dpi), bool(force))

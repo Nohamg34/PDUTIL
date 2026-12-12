@@ -7,17 +7,21 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QKeySequence
-from PySide6.QtWidgets import (QApplication, QComboBox, QDockWidget, QFileDialog, QInputDialog, QLabel,
+from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence
+import pymupdf as fitz
+from PySide6.QtWidgets import (QApplication, QComboBox, QDockWidget, QFileDialog, QInputDialog, QLabel, QLineEdit,
                                QMainWindow, QMenu, QMessageBox, QProgressDialog, QSizePolicy, QStackedWidget,
                                QToolBar, QToolButton, QWidget)
 
 from .. import APP_NAME, __version__, bridge, core, paths, updater
-from .dialogs import PDF_FILTER, McpDialog, MergeDialog, about_text
+from .dialogs import PDF_FILTER, McpDialog, about_text
+from .merge_dialog import MergeDialog
 from .icons import app_pixmap, dot, icon
 from .model import DocModel
 from .review_panel import ReviewPanel
 from .thumbs import ThumbList
+from . import tools_dialogs as td
+from .. import advanced
 from .viewer import IMAGE_FILTER, PageView
 from .welcome import Welcome
 from .widgets import TOOL_NAMES, PropsBar
@@ -27,6 +31,7 @@ TOOL_GROUPS = [
     [("text", "T"), ("arrow", "A"), ("line", "L"), ("rect", "R"), ("ellipse", "E"), ("freehand", "D"),
      ("highlight", "U"), ("note", "N"), ("image", "I"), ("eraser", "X")],
     [("strike", "B"), ("replace", "M"), ("insert", "K"), ("comment", "C")],
+    [("signature", "G"), ("redact", "Y"), ("link", "J")],
 ]
 TOOL_KEYS = [t for g in TOOL_GROUPS for t in g]
 
@@ -66,8 +71,9 @@ class Async(QObject):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, controller=None):
         super().__init__()
+        self.controller = controller
         self.settings = paths.Settings()
         self.model = DocModel()
         self.props = PropsBar(self)
@@ -100,6 +106,20 @@ class MainWindow(QMainWindow):
         self.review_dock = rdock
         self.review.activated.connect(self._goto_mark)
 
+        self.bookmarks = td.BookmarksPanel(self.model, lambda: self.view.current_page(), self)
+        bdock = QDockWidget("Signets", self)
+        bdock.setObjectName("bookmarks")
+        bdock.setWidget(self.bookmarks)
+        bdock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetClosable)
+        self.addDockWidget(Qt.LeftDockWidgetArea, bdock)
+        self.tabifyDockWidget(self.pages_dock, bdock)
+        self.pages_dock.raise_()
+        self.bookmarks_dock = bdock
+        self.bookmarks.activated.connect(lambda p: (self.view.goto(p), self._on_page_changed(p)))
+        self.view.signatureRequested.connect(self._place_signature)
+        self.view.linkRequested.connect(self._place_link)
+        self.signature_spec = None
+
         self.welcome.openRequested.connect(self.open_dialog)
         self.welcome.mergeRequested.connect(self.merge_dialog)
         self.welcome.imagesRequested.connect(self.pdf_from_images)
@@ -123,11 +143,17 @@ class MainWindow(QMainWindow):
         self.resizeDocks([self.pages_dock, self.review_dock], [175, 320], Qt.Horizontal)
         self._update_state()
 
-        # pont MCP
+        # pont MCP (porté par le contrôleur de l'appli s'il existe, sinon par cette fenêtre)
         self.invoker = Invoker()
-        self.bridge = bridge.BridgeServer(lambda m, p: self.invoker.call(lambda: self._bridge(m, p)))
+        self.bridge = None
         try:
-            port = self.bridge.start()
+            if controller is not None:
+                port = controller.bridge_port
+                if port is None:
+                    raise OSError(controller.bridge_error or "pont non démarré")
+            else:
+                self.bridge = bridge.BridgeServer(lambda m, p: self.invoker.call(lambda: self._bridge(m, p)))
+                port = self.bridge.start()
             self.bridge_port = port
             self.mcp_chip.setIcon(dot("#22c55e"))
             self.mcp_chip.setText("Claude : prêt")
@@ -190,6 +216,7 @@ class MainWindow(QMainWindow):
         self.a_mcp = A("Connecter à &Claude (MCP)…", self.mcp_dialog, None, "mcp")
         self.a_update = A("Vérifier les &mises à jour…", lambda: self.check_updates(manual=True))
         self.a_about = A("À &propos", lambda: QMessageBox.about(self, APP_NAME, about_text()))
+        self.a_default = A("Ouvrir les PDF avec PDUtil par défaut…", self.set_default_reader)
 
         self.tool_group = QActionGroup(self)
         self.tool_actions: dict[str, QAction] = {}
@@ -237,14 +264,49 @@ class MainWindow(QMainWindow):
         for t, _ in TOOL_GROUPS[2]:
             m.addAction(self.tool_actions[t])
         m.addSeparator()
+        m.addAction("Rechercher et remplacer dans le texte…", self.find_replace_dialog)
+        m.addAction("Retirer les marques traitées / refusées", self.clear_closed_marks)
+        m.addSeparator()
         m.addAction(self.review_dock.toggleViewAction())
+        m = mb.addMenu("&Outils")
+        self.tools_menu = m
+        T = lambda text, fn, ic=None, sc=None: (m.addAction(icon(ic), text, fn) if ic else m.addAction(text, fn)) \
+            if sc is None else self._menu_act(m, text, fn, ic, sc)
+        T("Numéroter les pages…", self.tool_numbers, "numbers")
+        T("En-tête / pied de page…", self.tool_header)
+        T("Filigrane…", self.tool_watermark, "watermark")
+        m.addSeparator()
+        T("Signer…", self.tool_sign, "signature")
+        T("Remplir le formulaire…", self.tool_form, "form")
+        m.addSeparator()
+        T("Caviarder un texte partout…", self.tool_redact_text, "redact")
+        T("Appliquer les caviardages (effacement définitif)…", self.tool_apply_redactions)
+        m.addSeparator()
+        T("Recadrer les pages…", self.tool_crop, "crop")
+        T("Changer le format des pages…", self.tool_resize)
+        T("Ajouter un signet ici", self.bookmarks.add, "bookmark", "Ctrl+Shift+B")
+        m.addSeparator()
+        T("Reconnaître le texte (OCR)…", self.tool_ocr, "ocr")
+        T("Comparer avec une autre version…", self.tool_compare, "compare")
+        m.addSeparator()
+        T("Protéger par mot de passe…", self.tool_protect, "lock")
+        self.a_unlock = T("Enregistrer sans mot de passe…", self.tool_unlock)
+        T("Compresser (réduire la taille)…", self.tool_compress, "compress")
+        m.aboutToShow.connect(self._tools_menu_state)
         m = mb.addMenu("&Affichage")
         m.addActions([self.a_zoom_in, self.a_zoom_out, self.a_fit_w, self.a_fit_p, self.a_100])
         m.addSeparator()
         m.addAction(self.pages_dock.toggleViewAction())
+        m.addAction(self.bookmarks_dock.toggleViewAction())
         m.addAction(self.review_dock.toggleViewAction())
+        m.addSeparator()
+        a = m.addAction("Afficher les PDF modifiés par Claude")
+        a.setCheckable(True)
+        a.setChecked(self.settings.get("show_agent_files", True))
+        a.setToolTip("Quand Claude modifie un fichier PDF, il s'ouvre (ou se met à jour) dans une fenêtre de lecture")
+        a.toggled.connect(lambda v: self.settings.set("show_agent_files", v))
         m = mb.addMenu("&Aide")
-        m.addActions([self.a_mcp, self.a_update, self.a_about])
+        m.addActions([self.a_mcp, self.a_default, self.a_update, self.a_about])
 
     def _build_toolbars(self):
         tb = QToolBar("Principal", self)
@@ -313,7 +375,7 @@ class MainWindow(QMainWindow):
         rail.setObjectName("rail")
         rail.setMovable(False)
         rail.setOrientation(Qt.Vertical)
-        rail.setIconSize(QSize(20, 20))
+        rail.setIconSize(QSize(18, 18))
         for gi, group in enumerate(TOOL_GROUPS):
             if gi:
                 rail.addSeparator()
@@ -387,9 +449,9 @@ class MainWindow(QMainWindow):
     def _err(self, e: Exception):
         QMessageBox.warning(self, APP_NAME, str(e) if isinstance(e, core.PdfError) else f"Erreur : {e}")
 
-    def _op(self, name: str, **params):
+    def _op(self, _name: str, /, **params):
         try:
-            return self.model.op(name, **params)
+            return self.model.op(_name, **params)
         except Exception as e:  # noqa: BLE001
             self._err(e)
             return None
@@ -417,11 +479,19 @@ class MainWindow(QMainWindow):
     def open_path(self, path: str, ask: bool = True) -> bool:
         if ask and not self.maybe_save():
             return False
-        try:
-            self.model.open(path)
-        except Exception as e:  # noqa: BLE001
-            self._err(e)
-            return False
+        password = None
+        while True:
+            try:
+                self.model.open(path, password)
+                break
+            except core.PasswordRequired as e:
+                pw, ok = QInputDialog.getText(self, "PDF protégé", f"{e}\nMot de passe :", QLineEdit.Password)
+                if not ok:
+                    return False
+                password = pw
+            except Exception as e:  # noqa: BLE001
+                self._err(e)
+                return False
         self.settings.set("last_dir", str(Path(path).parent))
         if self.model.path:
             self.settings.add_recent(self.model.path)
@@ -483,14 +553,17 @@ class MainWindow(QMainWindow):
     def merge_dialog(self):
         initial = [self.model.path] if self.model.path and not self.model.modified else []
         dlg = MergeDialog(self, initial)
-        if dlg.exec() and dlg.output:
-            try:
-                doc = core.merge(dlg.inputs(), dlg.output)
-                doc.close()
-            except Exception as e:  # noqa: BLE001
-                self._err(e)
+        if not dlg.exec():
+            return
+        if dlg.open_in_app and dlg.result_doc is not None:
+            if not self.maybe_save():
+                dlg.result_doc.close()
                 return
-            if QMessageBox.question(self, APP_NAME, f"PDF fusionné enregistré :\n{dlg.output}\n\nL'ouvrir ?") \
+            self.model.load(dlg.result_doc, None, modified=True)
+            self._initial_zoom()
+            self.statusBar().showMessage("Document assemblé : pense à l'enregistrer (Ctrl+S).", 8000)
+        elif dlg.output:
+            if QMessageBox.question(self, APP_NAME, f"PDF enregistré :\n{dlg.output}\n\nL'ouvrir ?") \
                     == QMessageBox.Yes:
                 self.open_path(dlg.output)
 
@@ -543,6 +616,215 @@ class MainWindow(QMainWindow):
         res = self._op("export_page_image", output=out, pages=[p + 1 for p in pages], dpi=dpi_v)
         if res:
             self.statusBar().showMessage(f"{len(res['files'])} image(s) enregistrée(s) : {res['files'][0]}", 8000)
+
+    def find_replace_dialog(self):
+        if not self.model.is_open:
+            return
+        find, ok = QInputDialog.getText(self, "Rechercher et remplacer", "Texte à chercher (accents et casse ignorés) :")
+        if not ok or not find.strip():
+            return
+        repl, ok = QInputDialog.getText(self, "Rechercher et remplacer",
+                                        f"Remplacer « {find} » par (vide = supprimer) :")
+        if not ok:
+            return
+        res = self._op("replace_text", find=find, replace=repl)
+        if res:
+            warns = [w for r in res["results"] for w in r.get("warnings", [])]
+            msg = f"{res['replaced']} occurrence(s) remplacée(s)."
+            if warns:
+                msg += "\n\nÀ vérifier :\n• " + "\n• ".join(warns[:10])
+            QMessageBox.information(self, APP_NAME, msg)
+
+    def clear_closed_marks(self):
+        if self.model.is_open:
+            res = self._op("clear_review", status="closed")
+            if res is not None:
+                self.statusBar().showMessage(f"{res['removed']} marque(s) retirée(s).", 5000)
+
+    # ================================================================== outils 2.0
+    def _menu_act(self, menu, text, fn, ic, sc):
+        a = QAction(icon(ic) if ic else QIcon(), text, self)
+        a.setShortcut(QKeySequence(sc))
+        a.triggered.connect(fn)
+        menu.addAction(a)
+        self.addAction(a)
+        return a
+
+    def _tools_menu_state(self):
+        has = self.model.is_open
+        for a in self.tools_menu.actions():
+            a.setEnabled(has)
+        self.a_unlock.setEnabled(has and bool(getattr(self.model, "password", None)))
+
+    def _scope(self, combo) -> list[int] | None:
+        return None if combo.currentData() == "all" else [p + 1 for p in self.selected_or_current()]
+
+    def _save_target(self, title: str, suffix: str) -> str | None:
+        base = Path(self.model.path) if self.model.path else Path(self.settings.get("last_dir", "")) / "document.pdf"
+        out, _ = QFileDialog.getSaveFileName(self, title, str(base.with_name(base.stem + suffix + ".pdf")), PDF_FILTER)
+        if out and not out.lower().endswith(".pdf"):
+            out += ".pdf"
+        return out or None
+
+    def _busy(self, fn):
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            return fn()
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def tool_numbers(self):
+        dlg = td.PageTextDialog(True, self)
+        if dlg.exec():
+            self._op("add_page_numbers", pages=self._scope(dlg.scope), **dlg.values())
+
+    def tool_header(self):
+        dlg = td.PageTextDialog(False, self)
+        if dlg.exec() and dlg.values()["text"].strip():
+            v = dlg.values()
+            self._op("add_header_footer", pages=self._scope(dlg.scope),
+                     filename=Path(self.model.path).name if self.model.path else None, **v)
+
+    def tool_watermark(self):
+        dlg = td.WatermarkDialog(self)
+        if dlg.exec():
+            self._op("add_watermark", pages=self._scope(dlg.scope), **dlg.values())
+
+    def tool_sign(self):
+        dlg = td.SignatureDialog(self.settings, self)
+        if dlg.exec():
+            self.signature_spec = dlg.spec
+            self.set_tool("signature")
+            self.statusBar().showMessage("Clique (ou trace un cadre) à l'endroit où signer.", 8000)
+
+    def _place_signature(self, page: int, rect: list):
+        if not self.signature_spec:
+            dlg = td.SignatureDialog(self.settings, self)
+            if not dlg.exec():
+                return
+            self.signature_spec = dlg.spec
+        if self._op("add_signature", page=page + 1, rect=rect, **self.signature_spec) is not None:
+            self.set_tool("select")
+
+    def _place_link(self, page: int, rect: list):
+        dlg = td.LinkDialog(self.model.page_count, self)
+        if dlg.exec():
+            v = dlg.values()
+            if v.get("url") == "":
+                return
+            self._op("add_link", page=page + 1, rect=rect, **v)
+
+    def tool_form(self):
+        fields = self._op("get_form_fields") or []
+        dlg = td.FormDialog(fields, self)
+        if dlg.exec() and fields:
+            res = self._op("fill_form", values=dlg.values(), flatten=dlg.flatten.isChecked())
+            if res:
+                self.statusBar().showMessage(f"{len(res['filled'])} champ(s) rempli(s).", 5000)
+
+    def tool_redact_text(self):
+        text, ok = QInputDialog.getText(self, "Caviarder", "Texte à masquer partout (accents et casse ignorés) :")
+        if not ok or not text.strip():
+            return
+        n = 0
+        for p in range(self.model.page_count):
+            r = self._op("mark_redaction", page=p + 1, text=text)
+            n += (r or {}).get("marked", 0)
+        if not n:
+            QMessageBox.information(self, APP_NAME, f"« {text} » introuvable.")
+            return
+        self.tool_apply_redactions(found=n)
+
+    def tool_apply_redactions(self, found: int | None = None):
+        doc = self.model.doc
+        n = sum(len(list(pg.annots(types=[fitz.PDF_ANNOT_REDACT]) or [])) for pg in doc)
+        if not n:
+            QMessageBox.information(self, APP_NAME, "Aucune zone à caviarder : utilise l'outil Caviarder (Y) ou "
+                                    "« Caviarder un texte partout ».")
+            return
+        msg = (f"{found} occurrence(s) marquée(s) en rouge.\n\n" if found else "") + \
+            f"Effacer définitivement le contenu de {n} zone(s) (texte, images, dessins) et le remplacer par un " \
+            "bloc noir ?\n\nAnnulable avec Ctrl+Z tant que le fichier n'est pas enregistré."
+        if QMessageBox.question(self, "Caviardage", msg) == QMessageBox.Yes:
+            self._op("apply_redactions")
+
+    def tool_crop(self):
+        dlg = td.CropDialog(self)
+        if dlg.exec():
+            self._op("crop_pages", pages=self._scope(dlg.scope), **dlg.values())
+
+    def tool_resize(self):
+        dlg = td.ResizeDialog(self)
+        if dlg.exec():
+            self._op("resize_pages", pages=self._scope(dlg.scope), **dlg.values())
+
+    def tool_ocr(self):
+        ok, msg = advanced.ocr_available()
+        if not ok:
+            QMessageBox.warning(self, APP_NAME, msg)
+            return
+        if QMessageBox.question(self, "OCR", "Reconnaître le texte des pages scannées (les pages qui ont déjà du "
+                                "texte sont ignorées) ?\nLe texte devient sélectionnable et cherchable.") \
+                != QMessageBox.Yes:
+            return
+        res = self._busy(lambda: self._op("ocr"))
+        if res:
+            QMessageBox.information(self, APP_NAME, f"OCR terminé : {len(res['pages_ocr'])} page(s), "
+                                    f"{res['words']} mot(s) reconnus."
+                                    + (f"\n{len(res['skipped_with_text'])} page(s) avaient déjà du texte."
+                                       if res["skipped_with_text"] else ""))
+
+    def tool_compare(self):
+        other, _ = QFileDialog.getOpenFileName(self, "Ancienne version à comparer", self.settings.get("last_dir", ""),
+                                               PDF_FILTER)
+        if not other:
+            return
+        import tempfile
+        tmp = Path(tempfile.gettempdir()) / f"pdutil_compare_{os.getpid()}.pdf"
+        tmp.write_bytes(self.model.doc.tobytes())
+        try:
+            res = self._busy(lambda: advanced.compare(other, str(tmp)))
+            dlg = td.CompareDialog(res, Path(other).name, self.model.title, self)
+            if dlg.exec():
+                out = self._save_target("Copie annotée", "_comparaison")
+                if out:
+                    self._busy(lambda: advanced.compare(other, str(tmp), out))
+                    if QMessageBox.question(self, APP_NAME, "Copie annotée enregistrée. L'ouvrir maintenant ?") \
+                            == QMessageBox.Yes:
+                        self.open_path(out)
+        except core.PdfError as e:
+            self._err(e)
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    def tool_protect(self):
+        dlg = td.ProtectDialog(self)
+        if dlg.exec():
+            out = self._save_target("Copie protégée", "_protege")
+            if out and self._op("protect", output=out, **dlg.values()):
+                self.statusBar().showMessage(f"Copie protégée enregistrée : {out}", 8000)
+
+    def tool_unlock(self):
+        out = self._save_target("Copie sans mot de passe", "_sans_mdp")
+        if out:
+            try:
+                self.model.doc.save(out, garbage=1, deflate=True, encryption=fitz.PDF_ENCRYPT_NONE)
+                self.statusBar().showMessage(f"Copie sans mot de passe : {out}", 8000)
+            except Exception as e:  # noqa: BLE001
+                self._err(e)
+
+    def tool_compress(self):
+        dlg = td.CompressDialog(self)
+        if dlg.exec():
+            out = self._save_target("Copie compressée", "_compresse")
+            if out:
+                res = self._busy(lambda: self._op("compress", output=out, **dlg.values()))
+                if res:
+                    QMessageBox.information(self, APP_NAME, f"Taille : {res['size_before'] / 1e6:.2f} Mo → "
+                                            f"{res['size_after'] / 1e6:.2f} Mo ({res['reduction']} de moins).\n{out}")
 
     def _goto_mark(self, page: int, xref: int):
         self.view.ensure_page_visible(page)
@@ -734,11 +1016,8 @@ class MainWindow(QMainWindow):
                 "review_open": len(core.review_marks(self.model.doc, None, "open")) if self.model.is_open else 0}
 
     def _raise(self):
-        if self.isMinimized():
-            self.showNormal()
-        self.show()
-        self.raise_()
-        self.activateWindow()
+        from .controller import bring_to_front
+        bring_to_front(self)
 
     def _bridge(self, method: str, p: dict):
         if method == "ping":
@@ -771,7 +1050,7 @@ class MainWindow(QMainWindow):
                                     "d'abord, ou app_open avec discard_changes=true.")
             self.model.source = "claude"
             try:
-                self.model.open(p["path"])
+                self.model.open(p["path"], p.get("password"))
             finally:
                 self.model.source = "user"
             if self.model.path:
@@ -815,6 +1094,20 @@ class MainWindow(QMainWindow):
         raise core.PdfError(f"Méthode inconnue : {method}")
 
     # ================================================================== mises à jour
+    def set_default_reader(self):
+        from .. import winassoc
+        if winassoc.is_default():
+            QMessageBox.information(self, APP_NAME, "PDUtil est déjà le lecteur PDF par défaut : un double-clic sur "
+                                    "un PDF l'ouvre dans le lecteur rapide, avec le bouton « Modifier ».")
+            return
+        if not winassoc.is_registered():
+            QMessageBox.information(self, APP_NAME, "Réinstalle PDUtil en cochant « Associer les fichiers PDF » "
+                                    "pour pouvoir le choisir comme lecteur par défaut.")
+            return
+        QMessageBox.information(self, APP_NAME, "Windows va te demander avec quelle application ouvrir les PDF :\n"
+                                "choisis PDUtil et coche « Toujours utiliser cette application ».")
+        winassoc.ask_default(int(self.winId()))
+
     def check_updates(self, manual: bool):
         import time
         if not manual:
@@ -897,5 +1190,6 @@ class MainWindow(QMainWindow):
         if not self.maybe_save():
             e.ignore()
             return
-        self.bridge.stop()
+        if self.bridge is not None:
+            self.bridge.stop()
         e.accept()

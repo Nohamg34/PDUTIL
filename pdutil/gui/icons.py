@@ -350,6 +350,129 @@ def _app(p, s):
     p.drawLine(QPointF(s * 0.33, s * 0.62), QPointF(s * 0.70, s * 0.36))
 
 
+# --------------------------------------------------------------------------- 2.0
+def _signature(p, s):
+    p.setPen(_pen(BLUE, 2))
+    path = QPainterPath(QPointF(4, 21))
+    path.cubicTo(QPointF(7, 8), QPointF(11, 8), QPointF(10, 18))
+    path.cubicTo(QPointF(9, 26), QPointF(15, 12), QPointF(17, 16))
+    path.cubicTo(QPointF(19, 20), QPointF(21, 13), QPointF(24, 15))
+    p.drawPath(path)
+    p.setPen(_pen(INK, 1.4))
+    p.drawLine(QPointF(4, 26.5), QPointF(28, 26.5))
+    p.setPen(_pen(ORANGE, 2.2))
+    p.drawLine(QPointF(22, 10), QPointF(28.5, 3.5))
+
+
+def _redact(p, s):
+    _doc(p)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#111827"))
+    p.drawRoundedRect(QRectF(10, 10, 13, 4), 1, 1)
+    p.drawRoundedRect(QRectF(10, 17, 9, 4), 1, 1)
+    p.setPen(_pen(QColor("#9ca3af"), 1.3))
+    p.drawLine(QPointF(11, 24.5), QPointF(21, 24.5))
+
+
+def _link(p, s):
+    p.setPen(_pen(BLUE, 2.4))
+    p.setBrush(Qt.NoBrush)
+    p.save()
+    p.translate(16, 16)
+    p.rotate(-45)
+    p.drawRoundedRect(QRectF(-12, -4.5, 13, 9), 4.5, 4.5)
+    p.drawRoundedRect(QRectF(-1, -4.5, 13, 9), 4.5, 4.5)
+    p.restore()
+
+
+def _bookmark(p, s):
+    p.setPen(_pen(ACCENT, 1.6))
+    p.setBrush(QColor("#c7d2fe"))
+    p.drawPolygon(QPolygonF([QPointF(9, 4), QPointF(23, 4), QPointF(23, 28), QPointF(16, 22), QPointF(9, 28)]))
+
+
+def _lock(p, s):
+    p.setPen(_pen(INK, 2.2))
+    p.setBrush(Qt.NoBrush)
+    p.drawArc(QRectF(10, 4, 12, 14), 0, 180 * 16)
+    p.drawLine(QPointF(10, 11), QPointF(10, 14))
+    p.drawLine(QPointF(22, 11), QPointF(22, 14))
+    p.setPen(_pen(QColor("#b45309"), 1.5))
+    p.setBrush(QColor("#fbbf24"))
+    p.drawRoundedRect(QRectF(7, 14, 18, 14), 2.5, 2.5)
+    p.setPen(_pen(QColor("#78350f"), 2))
+    p.drawLine(QPointF(16, 19), QPointF(16, 23))
+
+
+def _compress(p, s):
+    _doc(p, 9, 6, 14, 20)
+    p.setPen(_pen(GREEN, 2.2))
+    for y0, y1 in ((1.5, 9), (30.5, 23)):
+        p.drawLine(QPointF(16, y0), QPointF(16, y1))
+        d = 3 if y1 > y0 else -3
+        p.drawLine(QPointF(16, y1), QPointF(13, y1 - d))
+        p.drawLine(QPointF(16, y1), QPointF(19, y1 - d))
+
+
+def _watermark(p, s):
+    _doc(p)
+    p.save()
+    p.translate(16.5, 16)
+    p.rotate(-45)
+    _text(p, s, "W", 13, QColor(239, 68, 68, 150), True, QRectF(-10, -9, 20, 18))
+    p.restore()
+
+
+def _numbers(p, s):
+    _doc(p)
+    p.setPen(Qt.NoPen)
+    p.setBrush(ACCENT)
+    p.drawRoundedRect(QRectF(11.5, 19, 10, 7), 2, 2)
+    _text(p, s, "1", 7, QColor("white"), True, QRectF(11.5, 19, 10, 7))
+    p.setPen(_pen(QColor("#9ca3af"), 1.3))
+    p.drawLine(QPointF(11, 10), QPointF(21, 10))
+    p.drawLine(QPointF(11, 14), QPointF(19, 14))
+
+
+def _form(p, s):
+    p.setPen(_pen(INK, 1.5))
+    p.setBrush(QColor("white"))
+    p.drawRoundedRect(QRectF(4, 6, 24, 8), 2, 2)
+    p.drawRoundedRect(QRectF(4, 18, 8, 8), 2, 2)
+    p.setPen(_pen(GREEN, 2))
+    p.drawLine(QPointF(5.5, 22), QPointF(7.5, 24.5))
+    p.drawLine(QPointF(7.5, 24.5), QPointF(11, 19))
+    p.setPen(_pen(BLUE, 1.6))
+    p.drawLine(QPointF(7, 10), QPointF(17, 10))
+    p.setPen(_pen(QColor("#9ca3af"), 1.4))
+    p.drawLine(QPointF(15, 22), QPointF(27, 22))
+
+
+def _compare(p, s):
+    _doc(p, 3, 6, 13, 20)
+    _doc(p, 16, 6, 13, 20, fill="#dcfce7", pen=GREEN)
+    p.setPen(_pen(ORANGE, 1.8))
+    p.drawLine(QPointF(6, 13), QPointF(13, 13))
+    p.drawLine(QPointF(19, 13), QPointF(26, 13))
+
+
+def _crop(p, s):
+    p.setPen(_pen(INK, 2.2))
+    p.drawLine(QPointF(9, 3), QPointF(9, 23))
+    p.drawLine(QPointF(9, 23), QPointF(29, 23))
+    p.drawLine(QPointF(3, 9), QPointF(23, 9))
+    p.drawLine(QPointF(23, 9), QPointF(23, 29))
+
+
+def _ocr(p, s):
+    p.setPen(_pen(INK, 2))
+    for a, b, c in (((4, 10), (4, 4), (10, 4)), ((22, 4), (28, 4), (28, 10)),
+                    ((4, 22), (4, 28), (10, 28)), ((22, 28), (28, 28), (28, 22))):
+        p.drawLine(QPointF(*a), QPointF(*b))
+        p.drawLine(QPointF(*b), QPointF(*c))
+    _text(p, s, "Aa", 11, BLUE, True)
+
+
 DRAWERS = {
     "select": _select, "hand": _hand, "text": _textool, "arrow": _arrow, "line": _line, "rect": _rect,
     "ellipse": _ellipse, "freehand": _freehand, "highlight": _highlight, "note": _note, "image": _image,
@@ -358,7 +481,9 @@ DRAWERS = {
     "zoom_in": _zoom, "zoom_out": lambda p, s: _zoom(p, s, False), "open": _open, "save": _save,
     "merge": _merge, "rotate_right": _rotate, "rotate_left": lambda p, s: _rotate(p, s, True),
     "delete": _trash, "mcp": _plug, "app": _app, "export": _export, "review": _review, "pages": _pages,
-    "images_pdf": _images_pdf,
+    "images_pdf": _images_pdf, "signature": _signature, "redact": _redact, "link": _link,
+    "bookmark": _bookmark, "lock": _lock, "compress": _compress, "watermark": _watermark,
+    "numbers": _numbers, "form": _form, "compare": _compare, "crop": _crop, "ocr": _ocr,
 }
 
 

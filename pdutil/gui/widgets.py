@@ -17,6 +17,7 @@ TOOL_NAMES = {
     "note": "Note", "image": "Image", "eraser": "Gomme",
     "strike": "Barrer (supprimer)", "replace": "Remplacer le texte", "insert": "Insérer du texte",
     "comment": "Commenter",
+    "signature": "Signature", "redact": "Caviarder", "link": "Lien",
 }
 
 TOOL_HINTS = {
@@ -30,6 +31,9 @@ TOOL_HINTS = {
     "insert": "Clique à l'endroit où insérer du texte",
     "comment": "Sélectionne un passage pour le commenter",
     "highlight": "Sélectionne le texte à surligner",
+    "signature": "Clique (ou trace un cadre) où signer · la signature se choisit dans Outils > Signer",
+    "redact": "Trace un cadre sur ce qu'il faut masquer · Outils > Appliquer les caviardages pour effacer",
+    "link": "Trace un cadre sur la zone à rendre cliquable",
 }
 
 DEFAULTS = {

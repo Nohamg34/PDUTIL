@@ -10,13 +10,16 @@ from PySide6.QtCore import QObject, Signal
 from .. import core
 from ..ops import OPS, run_op
 
-STRUCTURAL = {"delete_pages", "reorder_pages", "move_page", "duplicate_page", "insert_pdf", "insert_blank_page",
+STRUCTURAL = {"resize_pages", "delete_pages", "reorder_pages", "move_page", "duplicate_page", "insert_pdf", "insert_blank_page",
               "insert_image_page", "rotate_pages"}
-GLOBAL = {"flatten_annotations", "clear_annotations", "set_metadata"}
+GLOBAL = {"duplicate_annotation", "add_header_footer", "add_page_numbers", "add_watermark", "fill_form", "apply_redactions", "redact", "crop_pages", "set_bookmarks", "add_bookmark", "delete_bookmark", "ocr", "flatten_annotations", "clear_annotations", "set_metadata", "replace_text", "clear_review"}
 MAX_UNDO_BYTES = 600 * 1024 * 1024
 
 DESCR = {
     "delete_pages": "pages supprimées", "reorder_pages": "pages réorganisées", "move_page": "page déplacée",
+    "replace_text": "texte remplacé", "clear_review": "marques de correction retirées",
+    "resize_annotation": "annotation redimensionnée", "set_line_points": "ligne modifiée",
+    "set_annotation_style": "style d'annotation modifié", "duplicate_annotation": "annotation dupliquée",
     "duplicate_page": "page dupliquée", "insert_pdf": "PDF inséré", "insert_blank_page": "page blanche insérée",
     "insert_image_page": "image ajoutée comme page", "rotate_pages": "pages pivotées",
     "insert_image": "image posée", "add_text": "texte ajouté", "add_arrow": "flèche ajoutée",
@@ -75,12 +78,14 @@ class DocModel(QObject):
         return bool(self._redo)
 
     # ------------------------------------------------------------------ fichiers
-    def open(self, path: str) -> None:
-        doc = core.open_doc(path)
+    def open(self, path: str, password: str | None = None) -> None:
+        doc = core.open_doc(path, password)
         is_pdf = not core.is_image(path)
-        self.load(doc, str(Path(path).resolve()) if is_pdf else None, modified=not is_pdf)
+        self.load(doc, str(Path(path).resolve()) if is_pdf else None, modified=not is_pdf,
+                  password=password if doc.is_encrypted or doc.needs_pass or password else None)
 
-    def load(self, doc: fitz.Document, path: str | None, modified: bool = False) -> None:
+    def load(self, doc: fitz.Document, path: str | None, modified: bool = False, password: str | None = None) -> None:
+        self.password = password
         if self.doc:
             self.doc.close()
         self.doc, self.path, self.modified = doc, path, modified
@@ -94,6 +99,7 @@ class DocModel(QObject):
         if self.doc:
             self.doc.close()
         self.doc, self.path, self.modified = None, None, False
+        self.password = None
         self._undo.clear()
         self._redo.clear()
         self.changed.emit(None)
@@ -105,7 +111,8 @@ class DocModel(QObject):
         target = path or self.path
         if not target:
             raise core.PdfError("Indique un chemin d'enregistrement.")
-        core.save_doc(self.doc, target)
+        # un PDF ouvert avec mot de passe reste protégé par ce mot de passe
+        core.save_doc(self.doc, target, password=getattr(self, "password", None))
         self.path = str(Path(target).resolve())
         self.modified = False
         self.stateChanged.emit()
@@ -123,6 +130,8 @@ class DocModel(QObject):
     def _restore(self, data: bytes) -> None:
         self.doc.close()
         self.doc = fitz.open(stream=data, filetype="pdf")
+        if self.doc.needs_pass and getattr(self, "password", None):
+            self.doc.authenticate(self.password)
 
     def apply(self, fn, pages: list[int] | None = None, desc: str = "modification"):
         """Exécute fn(doc) avec possibilité d'annuler. pages=None -> structure modifiée."""
@@ -141,7 +150,7 @@ class DocModel(QObject):
         self.stateChanged.emit()
         return result
 
-    def op(self, name: str, **params):
+    def op(self, name: str, /, **params):
         """Lance une opération de pdutil.ops (pages 1-based) sur le document."""
         if not self.doc:
             raise core.PdfError("Aucun document ouvert dans PDUtil.")
