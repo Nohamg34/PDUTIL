@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pymupdf as fitz
 from PySide6.QtCore import QElapsedTimer, QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtGui import (QColor, QCursor, QDrag, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPen,
+                           QPixmap, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFileDialog, QHBoxLayout, QInputDialog,
                                QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu, QMessageBox,
                                QPushButton, QSlider, QVBoxLayout)
@@ -37,7 +38,8 @@ class PageGrid(QListWidget):
         self.setWrapping(True)
         self.setResizeMode(QListView.Adjust)
         self.setMovement(QListView.Static)
-        self.setUniformItemSizes(True)
+        # pas de setUniformItemSizes : la taille serait mesurée sur la 1re case avant sa vignette
+        # (vignettes coupées) ; chaque case reçoit à la place la même sizeHint
         self.setSpacing(10)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setDragEnabled(True)
@@ -63,8 +65,55 @@ class PageGrid(QListWidget):
         h = int(w * 1.38)
         self.setIconSize(QSize(w, h))
         self.setGridSize(QSize(w + 34, h + 46))
+        for i in range(self.count()):
+            self.item(i).setSizeHint(self.cell_size())
+        self.doItemsLayout()
+
+    def cell_size(self) -> QSize:
+        g = self.gridSize()
+        return QSize(g.width() - 8, g.height() - 8)
 
     # ------------------------------------------------------------------ glisser
+    def startDrag(self, actions):  # noqa: N802
+        # Remplace celui de Qt : après un glisser « Déplacer », QAbstractItemView supprime les éléments
+        # sélectionnés (pensant que le dépôt a copié les données ailleurs). Or dropEvent a déjà déplacé
+        # ces éléments lui-même : ils disparaissaient.
+        items = self.selectedItems()
+        if not items:
+            return
+        drag = QDrag(self)
+        drag.setMimeData(self.mimeData(items))
+        pm = self._drag_pixmap(items)
+        if pm is not None:
+            drag.setPixmap(pm)
+            sz = pm.deviceIndependentSize()
+            drag.setHotSpot(QPoint(int(sz.width() / 2), int(sz.height() / 2)))
+        drag.exec(Qt.MoveAction, Qt.MoveAction)
+        self._reset_drag()
+
+    def _drag_pixmap(self, items) -> QPixmap | None:
+        ic = items[0].icon()
+        if ic.isNull():
+            return None
+        isz = self.iconSize()
+        pm = ic.pixmap(QSize(int(isz.width() * 0.6), int(isz.height() * 0.6)))
+        if len(items) > 1:  # pastille avec le nombre de pages glissées
+            pm = QPixmap(pm)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing)
+            d = pm.deviceIndependentSize()
+            r = QRect(int(d.width()) - 30, 4, 26, 26)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#4f46e5"))
+            p.drawEllipse(r)
+            p.setPen(QColor("white"))
+            f = p.font()
+            f.setBold(True)
+            p.setFont(f)
+            p.drawText(r, Qt.AlignCenter, str(len(items)))
+            p.end()
+        return pm
+
     def _dragged_items(self, e) -> list[QListWidgetItem]:
         return self.selectedItems() if e.source() is self else []
 
@@ -111,8 +160,25 @@ class PageGrid(QListWidget):
         e.accept()
 
     def _check_hold(self):
+        self._auto_scroll()
         if self._hold_item is not None and self._combine_item is None and self._hold_timer.elapsed() >= HOLD_MS:
             self._set_combine(self._hold_item)
+
+    def _auto_scroll(self):
+        """Fait défiler la grille quand on glisse près du bord haut ou bas (Qt ne le fait plus,
+        dragMoveEvent étant remplacé)."""
+        y, h, m = self._last_pos.y(), self.viewport().height(), 48
+        step = -(m - y) if y < m else (y - (h - m)) if y > h - m else 0
+        if not step:
+            return
+        sb = self.verticalScrollBar()
+        old = sb.value()
+        sb.setValue(old + max(-40, min(40, step)))
+        if sb.value() != old:
+            self._hold_item = None
+            self._set_combine(None)
+            self._indicator = self._indicator_rect(self._last_pos)
+            self.viewport().update()
 
     def _set_combine(self, it):
         if self._combine_item is it:
@@ -147,6 +213,10 @@ class PageGrid(QListWidget):
         i = self._insert_index(pos)
         if i < self.count():
             r = self.visualItemRect(self.item(i))
+            # souris en fin de ligne : la barre se dessine après la dernière case de cette ligne
+            if i > 0 and pos.y() < r.top() - 6:
+                p = self.visualItemRect(self.item(i - 1))
+                return QRect(p.right() + 4, p.top() + 4, 4, p.height() - 8)
             return QRect(r.left() - 7, r.top() + 4, 4, r.height() - 8)
         r = self.visualItemRect(self.item(self.count() - 1))
         return QRect(r.right() + 4, r.top() + 4, 4, r.height() - 8)
@@ -222,8 +292,8 @@ class MergeDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Fusionner et réorganiser")
         self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
-        scr = self.screen().availableGeometry() if self.screen() else QRect(0, 0, 1400, 900)
-        self.resize(int(scr.width() * 0.86), int(scr.height() * 0.86))
+        self._placed = False
+        self.resize(1100, 700)
         self.output: str | None = None
         self.result_doc: fitz.Document | None = None
         self.open_in_app = False
@@ -261,12 +331,12 @@ class MergeDialog(QDialog):
             bar.addWidget(b)
         bar.addSpacing(16)
         bar.addWidget(QLabel("Pages des images :"))
-        self.size = QComboBox()
+        self.page_size = QComboBox()
         for label, key in (("A4 (orientation auto)", "a4"), ("Lettre US", "letter"), ("A3", "a3"),
                            ("A5", "a5"), ("Taille de l'image", "image")):
-            self.size.addItem(label, key)
-        self.size.currentIndexChanged.connect(self._rethumb_composed)
-        bar.addWidget(self.size)
+            self.page_size.addItem(label, key)
+        self.page_size.currentIndexChanged.connect(self._rethumb_composed)
+        bar.addWidget(self.page_size)
         bar.addStretch()
         bar.addWidget(QLabel("Vignettes"))
         self.zoom = QSlider(Qt.Horizontal)
@@ -319,6 +389,28 @@ class MergeDialog(QDialog):
         self._update_count()
 
     # ------------------------------------------------------------------ sources
+    def showEvent(self, e):  # noqa: N802
+        super().showEvent(e)
+        if not self._placed:
+            self._placed = True
+            self._fit_screen()
+
+    def _fit_screen(self):
+        """90 % de l'écran où se trouve la fenêtre principale (ou la souris), centré, barre de titre
+        comprise, sans jamais dépasser l'écran."""
+        par = self.parentWidget()
+        scr = (par.window().screen() if par is not None else None) \
+            or QGuiApplication.screenAt(QCursor.pos()) or self.screen()
+        a = scr.availableGeometry()
+        title = max(0, self.frameGeometry().height() - self.height()) or 32
+        border = max(0, self.frameGeometry().width() - self.width())
+        w = min(max(int(a.width() * 0.9), min(self.minimumSizeHint().width(), a.width())), a.width() - border)
+        h = min(int(a.height() * 0.9), a.height() - title - border)
+        self.resize(w, h)
+        x = a.left() + (a.width() - w - border) // 2
+        y = a.top() + (a.height() - h - title - border) // 2
+        self.move(max(a.left(), x), max(a.top(), y))
+
     def resizeEvent(self, e):  # noqa: N802
         super().resizeEvent(e)
         self.empty.setGeometry(self.grid.rect())
@@ -391,6 +483,7 @@ class MergeDialog(QDialog):
         it.setData(ROLE, spec)
         it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled)
         it.setTextAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        it.setSizeHint(self.grid.cell_size())
         self._label(it)
         self.grid.insertItem(index, it)
         self._queue.append(it)
@@ -441,7 +534,7 @@ class MergeDialog(QDialog):
         else:
             tmp = fitz.open()
             if len(spec["images"]) == 1:
-                core.insert_image_page(tmp, spec["images"][0], page_size=self.size.currentData())
+                core.insert_image_page(tmp, spec["images"][0], page_size=self.page_size.currentData())
             else:
                 core.compose_images_page(tmp, spec["images"], page_size=self._compose_size())
             pg = tmp[0]
@@ -464,7 +557,7 @@ class MergeDialog(QDialog):
         return canvas
 
     def _compose_size(self):
-        s = self.size.currentData()
+        s = self.page_size.currentData()
         return "a4" if s == "image" else s
 
     def _rethumb(self, items):
@@ -577,7 +670,7 @@ class MergeDialog(QDialog):
         return out
 
     def build(self) -> fitz.Document:
-        size = self.size.currentData()
+        size = self.page_size.currentData()
         return core.assemble(self.items(), None, page_size=size)
 
     def _save(self):
